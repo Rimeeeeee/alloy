@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use alloy_eips::{
     eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718},
     eip4844::VERSIONED_HASH_VERSION_KZG,
-    eip7594::MAX_BLOBS_PER_TX_FUSAKA,
+    eip7594::{
+        BlobTransactionSidecarVariant, Decodable7594, Encodable7594, MAX_BLOBS_PER_TX_FUSAKA,
+    },
     eip7623::tokens_in_calldata,
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
@@ -20,8 +22,149 @@ use alloy_eips::{
 };
 use alloy_primitives::{keccak256, Address, Bytes, ChainId, Sealable, TxKind, B256, U256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
+use core::fmt;
 
-use super::Transaction;
+use super::{delegate_transaction, Transaction};
+
+/// The EIP-8141 network representation, with an optional blob sidecar.
+///
+/// Transactions without blob hashes are propagated in their canonical form. Transactions with
+/// blob hashes use the sidecar wrapper. Decoding rejects bare transactions carrying blob hashes;
+/// use [`TxEip8141`] to decode their canonical representation without a sidecar.
+///
+/// These standalone types do not extend Alloy's general transaction-envelope enums.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(untagged))]
+pub enum TxEip8141Variant<T = BlobTransactionSidecarVariant> {
+    /// A canonical EIP-8141 transaction without a sidecar.
+    TxEip8141(TxEip8141),
+    /// An EIP-8141 transaction with its network sidecar.
+    TxEip8141WithSidecar(TxEip8141WithSidecar<T>),
+}
+
+impl<T> TxEip8141Variant<T> {
+    /// Returns the canonical transaction.
+    pub const fn tx(&self) -> &TxEip8141 {
+        match self {
+            Self::TxEip8141(tx) => tx,
+            Self::TxEip8141WithSidecar(tx) => tx.tx(),
+        }
+    }
+
+    /// Returns the sidecar, if present.
+    pub const fn sidecar(&self) -> Option<&T> {
+        match self {
+            Self::TxEip8141(_) => None,
+            Self::TxEip8141WithSidecar(tx) => Some(tx.sidecar()),
+        }
+    }
+
+    /// Returns the sidecar mutably, if present.
+    pub const fn sidecar_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::TxEip8141(_) => None,
+            Self::TxEip8141WithSidecar(tx) => Some(&mut tx.sidecar),
+        }
+    }
+}
+
+impl<T> From<TxEip8141> for TxEip8141Variant<T> {
+    fn from(tx: TxEip8141) -> Self {
+        Self::TxEip8141(tx)
+    }
+}
+
+impl<T> From<TxEip8141WithSidecar<T>> for TxEip8141Variant<T> {
+    fn from(tx: TxEip8141WithSidecar<T>) -> Self {
+        Self::TxEip8141WithSidecar(tx)
+    }
+}
+
+impl<T> Sealable for TxEip8141Variant<T> {
+    fn hash_slow(&self) -> B256 {
+        self.tx().tx_hash()
+    }
+}
+
+impl<T> Typed2718 for TxEip8141Variant<T> {
+    fn ty(&self) -> u8 {
+        TxEip8141::tx_type()
+    }
+}
+
+impl<T> IsTyped2718 for TxEip8141Variant<T> {
+    fn is_type(ty: u8) -> bool {
+        ty == TxEip8141::tx_type()
+    }
+}
+
+impl<T: fmt::Debug + Send + Sync + 'static> Transaction for TxEip8141Variant<T> {
+    delegate_transaction!(self => self.tx());
+}
+
+impl<T: Encodable7594> Encodable for TxEip8141Variant<T> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::TxEip8141(tx) => tx.encode(out),
+            Self::TxEip8141WithSidecar(tx) => tx.encode(out),
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::TxEip8141(tx) => tx.length(),
+            Self::TxEip8141WithSidecar(tx) => tx.length(),
+        }
+    }
+}
+
+impl<T: Decodable7594> Decodable for TxEip8141Variant<T> {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut trial = *buf;
+        let fields = Header::decode_bytes(&mut trial, true)?;
+        // The canonical transaction starts with a scalar chain ID. A nested list identifies the
+        // sidecar wrapper; malformed wrappers must not fall back to canonical decoding.
+        if fields.first().is_some_and(|byte| *byte >= 0xc0) {
+            return TxEip8141WithSidecar::decode(buf).map(Self::TxEip8141WithSidecar);
+        }
+        let tx = TxEip8141::decode(buf)?;
+        if !tx.blob_versioned_hashes.is_empty() {
+            return Err(alloy_rlp::Error::Custom(
+                "pooled frame transaction requires a blob sidecar",
+            ));
+        }
+        Ok(Self::TxEip8141(tx))
+    }
+}
+
+impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
+    fn encode_2718_len(&self) -> usize {
+        self.length() + 1
+    }
+
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        out.put_u8(TxEip8141::tx_type());
+        self.encode(out);
+    }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx().tx_hash()
+    }
+}
+
+impl<T: Decodable7594> Decodable2718 for TxEip8141Variant<T> {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        if ty != TxEip8141::tx_type() {
+            return Err(Eip2718Error::UnexpectedType(ty));
+        }
+        Self::decode(buf).map_err(Into::into)
+    }
+
+    fn fallback_decode(_: &mut &[u8]) -> Eip2718Result<Self> {
+        Err(Eip2718Error::UnexpectedType(TxEip8141::tx_type()))
+    }
+}
 
 /// A standalone [EIP-8141] frame transaction.
 ///
@@ -448,6 +591,118 @@ impl Transaction for TxEip8141 {
     }
 }
 
+/// An EIP-8141 transaction paired with its network blob sidecar.
+///
+/// RLP encodes a list containing the canonical transaction followed by the sidecar fields. The
+/// sidecar is excluded from the transaction hash. Decoding checks the RLP layout but does not
+/// validate the transaction, blob hashes, commitments, or proofs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TxEip8141WithSidecar<T = BlobTransactionSidecarVariant> {
+    /// The canonical EIP-8141 transaction.
+    pub tx: TxEip8141,
+    /// The network blob sidecar.
+    pub sidecar: T,
+}
+
+impl<T> TxEip8141WithSidecar<T> {
+    /// Creates a transaction with a network sidecar, without validating either.
+    pub const fn new(tx: TxEip8141, sidecar: T) -> Self {
+        Self { tx, sidecar }
+    }
+
+    /// Returns the canonical transaction.
+    pub const fn tx(&self) -> &TxEip8141 {
+        &self.tx
+    }
+
+    /// Returns the sidecar.
+    pub const fn sidecar(&self) -> &T {
+        &self.sidecar
+    }
+
+    /// Splits the transaction and sidecar.
+    pub fn into_parts(self) -> (TxEip8141, T) {
+        (self.tx, self.sidecar)
+    }
+}
+
+impl<T> Sealable for TxEip8141WithSidecar<T> {
+    fn hash_slow(&self) -> B256 {
+        self.tx.tx_hash()
+    }
+}
+
+impl<T> Typed2718 for TxEip8141WithSidecar<T> {
+    fn ty(&self) -> u8 {
+        TxEip8141::tx_type()
+    }
+}
+
+impl<T> IsTyped2718 for TxEip8141WithSidecar<T> {
+    fn is_type(ty: u8) -> bool {
+        ty == TxEip8141::tx_type()
+    }
+}
+
+impl<T: fmt::Debug + Send + Sync + 'static> Transaction for TxEip8141WithSidecar<T> {
+    delegate_transaction!(self => &self.tx);
+}
+
+impl<T: Encodable7594> Encodable for TxEip8141WithSidecar<T> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        let payload_length = self.tx.length() + self.sidecar.encode_7594_len();
+        Header { list: true, payload_length }.encode(out);
+        self.tx.encode(out);
+        self.sidecar.encode_7594(out);
+    }
+
+    fn length(&self) -> usize {
+        let payload_length = self.tx.length() + self.sidecar.encode_7594_len();
+        Header { list: true, payload_length }.length_with_payload()
+    }
+}
+
+impl<T: Decodable7594> Decodable for TxEip8141WithSidecar<T> {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut fields = Header::decode_bytes(buf, true)?;
+        let tx = TxEip8141::decode(&mut fields)?;
+        let sidecar = T::decode_7594(&mut fields)?;
+        if !fields.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
+        }
+        Ok(Self { tx, sidecar })
+    }
+}
+
+impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
+    fn encode_2718_len(&self) -> usize {
+        self.length() + 1
+    }
+
+    fn encode_2718(&self, out: &mut dyn BufMut) {
+        out.put_u8(TxEip8141::tx_type());
+        self.encode(out);
+    }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx.tx_hash()
+    }
+}
+
+impl<T: Decodable7594> Decodable2718 for TxEip8141WithSidecar<T> {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        if ty != TxEip8141::tx_type() {
+            return Err(Eip2718Error::UnexpectedType(ty));
+        }
+        Self::decode(buf).map_err(Into::into)
+    }
+
+    fn fallback_decode(_: &mut &[u8]) -> Eip2718Result<Self> {
+        Err(Eip2718Error::UnexpectedType(TxEip8141::tx_type()))
+    }
+}
+
 /// A structural validation error in an EIP-8141 transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TxEip8141ValidationError {
@@ -808,15 +1063,172 @@ mod tests {
     use super::*;
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
+        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
         eip8141::{
             FrameAddress, SignatureMessage, SignatureScheme, EXPIRY_VERIFIER, SECP256K1N,
             SECP256R1N,
         },
     };
 
+    use crate::{Blob, Bytes48};
     use alloy_primitives::hex;
     use arbitrary::{Arbitrary, Unstructured};
     use rand::{rngs::StdRng, RngCore, SeedableRng};
+
+    type NetworkTx = TxEip8141Variant<BlobTransactionSidecarEip7594>;
+
+    fn canonical_tx() -> TxEip8141 {
+        let mut tx = TxEip8141 {
+            chain_id: 1,
+            nonce_keys: Some(vec![U256::from(1)]),
+            frames: vec![Frame { data: Bytes::from_static(&[0, 1]), ..Default::default() }],
+            signatures: vec![FrameSignature {
+                scheme: SignatureScheme::Arbitrary,
+                signature: Bytes::from_static(&[0x11, 0x22]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        tx.fees.max_fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(tx.gas_limit());
+        tx.fees.max_priority_fee_per_gas = U256::MAX;
+        tx
+    }
+
+    fn with_sidecar() -> TxEip8141WithSidecar<BlobTransactionSidecarEip7594> {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::repeat_byte(0x11)],
+            vec![Bytes48::repeat_byte(0x22); CELLS_PER_EXT_BLOB],
+        );
+        let tx = TxEip8141 {
+            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            ..canonical_tx()
+        };
+        TxEip8141WithSidecar::new(tx, sidecar)
+    }
+
+    #[test]
+    fn canonical_and_sidecar_network_roundtrips() {
+        let canonical = canonical_tx();
+        let bare = NetworkTx::from(canonical.clone());
+        assert_eq!(alloy_rlp::encode(&bare), alloy_rlp::encode(&canonical));
+        assert_eq!(bare.encoded_2718(), canonical.encoded_2718());
+
+        let wrapped = with_sidecar();
+        let encoded = wrapped.encoded_2718();
+        assert_eq!(
+            TxEip8141WithSidecar::<BlobTransactionSidecarEip7594>::decode_2718_exact(&encoded)
+                .unwrap(),
+            wrapped
+        );
+        for tx in [bare, NetworkTx::from(wrapped)] {
+            let rlp = alloy_rlp::encode(&tx);
+            assert_eq!(rlp.len(), tx.length());
+            assert_eq!(NetworkTx::decode(&mut rlp.as_slice()).unwrap(), tx);
+            let encoded = tx.encoded_2718();
+            assert_eq!(encoded.len(), tx.encode_2718_len());
+            assert_eq!(NetworkTx::decode_2718_exact(&encoded).unwrap(), tx);
+            let mut network = Vec::new();
+            tx.network_encode(&mut network);
+            assert_eq!(network.len(), tx.network_len());
+            assert_eq!(NetworkTx::network_decode(&mut network.as_slice()).unwrap(), tx);
+        }
+    }
+
+    #[test]
+    fn sidecars_do_not_change_hashes_or_fee_estimates() {
+        let wrapped = with_sidecar();
+        let expected = wrapped.tx.tx_hash();
+        assert_eq!(wrapped.hash_slow(), expected);
+        assert_eq!(wrapped.trie_hash(), expected);
+        assert_eq!(wrapped.clone().seal().hash(), expected);
+        let mut tx = NetworkTx::from(wrapped);
+        assert_eq!(tx.effective_tip_per_gas(1), tx.tx().effective_tip_per_gas(1));
+        assert_eq!(tx.effective_gas_price(Some(1)), tx.tx().effective_gas_price(Some(1)));
+        assert_eq!(tx.gas_limit(), tx.tx().gas_limit());
+        assert_eq!(tx.max_fee_per_blob_gas(), tx.tx().max_fee_per_blob_gas());
+        let before = tx.encoded_2718();
+        tx.sidecar_mut().unwrap().blobs[0][0] = 1;
+        assert_ne!(tx.encoded_2718(), before);
+        assert_eq!(tx.hash_slow(), expected);
+        assert_eq!(tx.trie_hash(), expected);
+        assert_eq!(tx.seal().hash(), expected);
+    }
+
+    #[test]
+    fn blob_hashes_require_sidecars_only_for_network_decoding() {
+        let tx = with_sidecar().tx;
+        let encoded = tx.encoded_2718();
+        assert_eq!(TxEip8141::decode_2718_exact(&encoded).unwrap(), tx);
+        assert!(NetworkTx::decode_2718_exact(&encoded).is_err());
+    }
+
+    #[test]
+    fn sidecar_decoder_is_bounded_to_the_outer_list() {
+        // An opaque decoder may consume its entire input; bytes after the wrapper belong to the
+        // next network item and must never be passed to the sidecar decoder.
+        #[derive(Debug, PartialEq, Eq)]
+        struct OpaqueSidecar(Vec<u8>);
+
+        impl Encodable7594 for OpaqueSidecar {
+            fn encode_7594_len(&self) -> usize {
+                self.0.len()
+            }
+
+            fn encode_7594(&self, out: &mut dyn BufMut) {
+                out.put_slice(&self.0);
+            }
+        }
+
+        impl Decodable7594 for OpaqueSidecar {
+            fn decode_7594(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+                Ok(Self(core::mem::take(buf).to_vec()))
+            }
+        }
+
+        let wrapped =
+            TxEip8141WithSidecar::new(canonical_tx(), OpaqueSidecar(vec![1, 0xc0, 0xc0, 0xc0]));
+        let mut encoded = alloy_rlp::encode(&wrapped);
+        encoded.extend_from_slice(&[0x01, 0x02]);
+        let mut buf = encoded.as_slice();
+        assert_eq!(TxEip8141WithSidecar::<OpaqueSidecar>::decode(&mut buf).unwrap(), wrapped);
+        assert_eq!(buf, &[0x01, 0x02]);
+        let mut buf = encoded.as_slice();
+        assert_eq!(TxEip8141Variant::<OpaqueSidecar>::decode(&mut buf).unwrap(), wrapped.into());
+        assert_eq!(buf, &[0x01, 0x02]);
+    }
+
+    #[test]
+    fn rejects_malformed_sidecar_wrappers() {
+        let wrapped = with_sidecar();
+        let encoded = alloy_rlp::encode(&wrapped);
+        for len in [0, 1, 2, encoded.len() - 1] {
+            assert!(NetworkTx::decode(&mut &encoded[..len]).is_err());
+        }
+        let mut fields = Header::decode_bytes(&mut encoded.as_slice(), true).unwrap().to_vec();
+        // A sidecar placed outside the declared list must not be read as part of it.
+        let mut short = Vec::new();
+        Header { list: true, payload_length: wrapped.tx.length() }.encode(&mut short);
+        short.extend_from_slice(&fields);
+        assert!(NetworkTx::decode(&mut short.as_slice()).is_err());
+        // Nor may the wrapper contain unconsumed fields after the sidecar.
+        fields.push(0x80);
+        let mut extra = Vec::new();
+        Header { list: true, payload_length: fields.len() }.encode(&mut extra);
+        extra.extend_from_slice(&fields);
+        assert!(NetworkTx::decode(&mut extra.as_slice()).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_preserves_the_sidecar_variant_and_blob_bytes() {
+        for tx in [NetworkTx::from(canonical_tx()), NetworkTx::from(with_sidecar())] {
+            let json = serde_json::to_value(&tx).unwrap();
+            assert_eq!(json.get("sidecar").is_some(), tx.sidecar().is_some());
+            let decoded: NetworkTx = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, tx);
+        }
+    }
 
     fn valid_tx() -> TxEip8141 {
         TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }
