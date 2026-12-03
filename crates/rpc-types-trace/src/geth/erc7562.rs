@@ -112,6 +112,8 @@ pub enum CallFrameType {
     Create,
     /// The create2 frame type.
     Create2,
+    /// Experimental transient creation (EIP-8360).
+    TCreate,
     /// The selfdestruct frame type.
     SelfDestruct,
 }
@@ -136,6 +138,15 @@ mod tests {
     use super::*;
     use crate::geth::*;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn tcreate_call_frame_type_roundtrip() {
+        assert_eq!(serde_json::to_string(&CallFrameType::TCreate).unwrap(), r#""TCREATE""#);
+        assert_eq!(
+            serde_json::from_str::<CallFrameType>(r#""TCREATE""#).unwrap(),
+            CallFrameType::TCreate
+        );
+    }
 
     #[test]
     fn test_serialize_erc7562_trace() {

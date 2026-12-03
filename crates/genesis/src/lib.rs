@@ -433,6 +433,14 @@ pub struct ChainConfig {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_u64_opt")]
     pub bogota_time: Option<u64>,
 
+    /// Experimental EIP-8360 activation time, effective only once Bogota is active.
+    #[serde(
+        rename = "eip8360Time",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_u64_opt"
+    )]
+    pub eip8360_time: Option<u64>,
+
     /// Accounts whose nonce is set to one at the EIP-8253 transition.
     ///
     /// `None` leaves the chain-specific default to the client; `Some([])` disables the transition.
@@ -609,6 +617,8 @@ pub mod serde_bincode_compat {
         #[serde(default)]
         bogota_time: Option<u64>,
         #[serde(default)]
+        eip8360_time: Option<u64>,
+        #[serde(default)]
         bpo1_time: Option<u64>,
         #[serde(default)]
         bpo2_time: Option<u64>,
@@ -665,6 +675,7 @@ pub mod serde_bincode_compat {
                 osaka_time: value.osaka_time,
                 amsterdam_time: value.amsterdam_time,
                 bogota_time: value.bogota_time,
+                eip8360_time: value.eip8360_time,
                 bpo1_time: value.bpo1_time,
                 bpo2_time: value.bpo2_time,
                 bpo3_time: value.bpo3_time,
@@ -714,6 +725,7 @@ pub mod serde_bincode_compat {
                 osaka_time: value.osaka_time,
                 amsterdam_time: value.amsterdam_time,
                 bogota_time: value.bogota_time,
+                eip8360_time: value.eip8360_time,
                 bpo1_time: value.bpo1_time,
                 bpo2_time: value.bpo2_time,
                 bpo3_time: value.bpo3_time,
@@ -794,6 +806,26 @@ pub mod serde_bincode_compat {
         }
 
         #[test]
+        fn eip8360_time_uses_typed_timestamp_serialization() {
+            for input in
+                [r#"{"chainId":1,"eip8360Time":42}"#, r#"{"chainId":1,"eip8360Time":"0x2a"}"#]
+            {
+                let config: ChainConfig = serde_json::from_str(input).unwrap();
+                assert_eq!(config.eip8360_time, Some(42));
+                let roundtrip: ChainConfig =
+                    serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+                assert_eq!(roundtrip.eip8360_time, Some(42));
+            }
+            for input in [
+                r#"{"chainId":1,"eip8360Time":true}"#,
+                r#"{"chainId":1,"eip8360Time":-1}"#,
+                r#"{"chainId":1,"eip8360Time":"invalid"}"#,
+            ] {
+                assert!(serde_json::from_str::<ChainConfig>(input).is_err());
+            }
+        }
+
+        #[test]
         fn test_chain_config_with_blob_schedule_bincode() {
             let mut blob_schedule = BTreeMap::new();
             blob_schedule.insert(
@@ -844,6 +876,7 @@ pub mod serde_bincode_compat {
                 osaka_time: None,
                 amsterdam_time: None,
                 bogota_time: Some(700),
+                eip8360_time: Some(800),
                 eip8253_accounts: Some(crate::EIP8253_MAINNET_ACCOUNTS.to_vec()),
                 bpo1_time: None,
                 bpo2_time: None,
@@ -1109,6 +1142,7 @@ impl Default for ChainConfig {
             osaka_time: None,
             amsterdam_time: None,
             bogota_time: None,
+            eip8360_time: None,
             eip8253_accounts: None,
             bpo1_time: None,
             bpo2_time: None,
