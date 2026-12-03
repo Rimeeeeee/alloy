@@ -361,6 +361,8 @@ pub enum CreationMethod {
     Create,
     /// Create2
     Create2,
+    /// Experimental transient creation (EIP-8360).
+    TCreate,
     /// EofCreate
     EofCreate,
 }
