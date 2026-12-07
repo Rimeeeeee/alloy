@@ -411,7 +411,7 @@ mod tests {
         data[0] = 1;
         let request: TransactionRequest = serde_json::from_value(json!({
             "type":"0x6", "from":Address::repeat_byte(0x11), "chainId":"0x1", "nonce":"0x0", "nonceKeys":[],
-            "frames":[{"mode":"0x4", "target":alloy_eips::eip8141::SECP256K1_VERIFIER,
+            "frames":[{"mode":"0x3", "target":alloy_eips::eip8141::SECP256K1_VERIFIER,
                 "executionGas":"0xc1c", "stateGas":"0x0", "data":alloy_primitives::Bytes::from(data)}],
             "maxFee":"0x1", "maxPriorityFeePerGas":"0x0", "blobVersionedHashes":[]
         })).unwrap();

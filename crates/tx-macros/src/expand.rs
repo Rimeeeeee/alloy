@@ -545,6 +545,18 @@ impl Expander {
         let variant_names = self.variants.variant_names();
         let variant_types = self.variants.variant_types();
 
+        let trie_hash_arms = self.variants.all.iter().map(|variant| {
+            let name = &variant.name;
+            // A seal can cache an identifying hash that differs from the trie commitment.
+            let sealed = matches!(&variant.ty, syn::Type::Path(path)
+                if path.path.segments.last().is_some_and(|segment| segment.ident == "Sealed"));
+            if sealed {
+                quote! { Self::#name(tx) => #alloy_primitives::keccak256(tx.encoded_2718()), }
+            } else {
+                quote! { Self::#name(tx) => tx.trie_hash(), }
+            }
+        });
+
         quote! {
             impl #impl_generics #alloy_eips::Encodable2718 for #input_type_name #ty_generics
             where
@@ -564,7 +576,7 @@ impl Expander {
 
                 fn trie_hash(&self) -> #alloy_primitives::B256 {
                     match self {
-                        #(Self::#variant_names(tx) => tx.trie_hash(),)*
+                        #(#trie_hash_arms)*
                     }
                 }
             }
