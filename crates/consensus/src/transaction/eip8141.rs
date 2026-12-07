@@ -26,7 +26,7 @@ use alloy_primitives::{
 };
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 
-use crate::Transaction;
+use crate::{transaction::delegate_transaction, Transaction};
 
 /// A structural validation error in an EIP-8141 transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -543,22 +543,20 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
         out.put_u8(FRAME_TX_TYPE);
         self.encode(out);
     }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx().trie_hash()
+    }
 }
 
-impl<T: Decodable7594 + Clone> Decodable for TxEip8141Variant<T> {
+impl<T: Decodable7594> Decodable for TxEip8141Variant<T> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let needle = &mut &**buf;
-        let trial = &mut &**buf;
-
-        let outer = Header::decode(needle)?;
-        if !outer.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        if Header::decode(needle).is_ok_and(|header| header.list) {
-            if let Ok(tx) = TxEip8141WithSidecar::decode(trial) {
-                *buf = *trial;
-                return Ok(Self::TxEip8141WithSidecar(tx));
-            }
+        // Inspect only this list's payload. A nested first list distinguishes sidecars from chain
+        // IDs.
+        let mut remaining = *buf;
+        let fields = Header::decode_bytes(&mut remaining, true)?;
+        if fields.first().is_some_and(|byte| *byte >= 0xc0) {
+            return TxEip8141WithSidecar::decode(buf).map(Self::TxEip8141WithSidecar);
         }
         let tx = TxEip8141::decode(buf)?;
         if !tx.blob_versioned_hashes.is_empty() {
@@ -570,7 +568,7 @@ impl<T: Decodable7594 + Clone> Decodable for TxEip8141Variant<T> {
     }
 }
 
-impl<T: Decodable7594 + Clone> Decodable2718 for TxEip8141Variant<T> {
+impl<T: Decodable7594> Decodable2718 for TxEip8141Variant<T> {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
         if ty != FRAME_TX_TYPE {
             return Err(Eip2718Error::UnexpectedType(ty));
@@ -584,97 +582,7 @@ impl<T: Decodable7594 + Clone> Decodable2718 for TxEip8141Variant<T> {
 }
 
 impl<T: fmt::Debug + Send + Sync + 'static> Transaction for TxEip8141Variant<T> {
-    fn frame_transaction(&self) -> Option<&TxEip8141> {
-        Some(self.tx())
-    }
-
-    fn chain_id(&self) -> Option<ChainId> {
-        self.tx().chain_id()
-    }
-
-    fn nonce(&self) -> u64 {
-        self.tx().nonce()
-    }
-
-    fn gas_limit(&self) -> u64 {
-        self.tx().gas_limit()
-    }
-
-    fn gas_price(&self) -> Option<u128> {
-        self.tx().gas_price()
-    }
-
-    fn max_fee_per_gas(&self) -> u128 {
-        self.tx().max_fee_per_gas()
-    }
-
-    fn max_fee_per_gas_u256(&self) -> U256 {
-        self.tx().max_fee_per_gas_u256()
-    }
-
-    fn max_priority_fee_per_gas(&self) -> Option<u128> {
-        self.tx().max_priority_fee_per_gas()
-    }
-
-    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
-        self.tx().max_priority_fee_per_gas_u256()
-    }
-
-    fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        self.tx().max_fee_per_blob_gas()
-    }
-
-    fn max_fee_per_blob_gas_u256(&self) -> Option<U256> {
-        self.tx().max_fee_per_blob_gas_u256()
-    }
-
-    fn priority_fee_or_price(&self) -> u128 {
-        self.tx().priority_fee_or_price()
-    }
-
-    fn priority_fee_or_price_u256(&self) -> U256 {
-        self.tx().priority_fee_or_price_u256()
-    }
-
-    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
-        self.tx().effective_gas_price(base_fee)
-    }
-
-    fn effective_gas_price_u256(&self, base_fee: Option<u64>) -> U256 {
-        self.tx().effective_gas_price_u256(base_fee)
-    }
-
-    fn is_dynamic_fee(&self) -> bool {
-        true
-    }
-
-    fn kind(&self) -> TxKind {
-        self.tx().kind()
-    }
-
-    fn is_create(&self) -> bool {
-        false
-    }
-
-    fn value(&self) -> U256 {
-        U256::ZERO
-    }
-
-    fn input(&self) -> &Bytes {
-        self.tx().input()
-    }
-
-    fn access_list(&self) -> Option<&alloy_eips::eip2930::AccessList> {
-        None
-    }
-
-    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
-        Some(&self.tx().blob_versioned_hashes)
-    }
-
-    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
-        None
-    }
+    delegate_transaction!(self => self.tx());
 }
 
 /// Immutable pooled frame transaction with its derived gas limit computed once.
@@ -777,7 +685,7 @@ impl<T: Encodable7594> Encodable for CachedFrameTransaction<T> {
     }
 }
 
-impl<T: Decodable7594 + Clone> Decodable for CachedFrameTransaction<T> {
+impl<T: Decodable7594> Decodable for CachedFrameTransaction<T> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         TxEip8141Variant::decode(buf).map(Self::new)
     }
@@ -790,9 +698,13 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for CachedFrameTransaction<T>
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.inner.encode_2718(out);
     }
+
+    fn trie_hash(&self) -> B256 {
+        self.inner.trie_hash()
+    }
 }
 
-impl<T: Decodable7594 + Clone> Decodable2718 for CachedFrameTransaction<T> {
+impl<T: Decodable7594> Decodable2718 for CachedFrameTransaction<T> {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
         TxEip8141Variant::typed_decode(ty, buf).map(Self::new)
     }
@@ -972,25 +884,25 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
         out.put_u8(FRAME_TX_TYPE);
         self.encode(out);
     }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx.trie_hash()
+    }
 }
 
-impl<T: Decodable7594 + Clone> Decodable for TxEip8141WithSidecar<T> {
+impl<T: Decodable7594> Decodable for TxEip8141WithSidecar<T> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        let remaining = buf.len();
-        let tx = TxEip8141::decode(buf)?;
-        let sidecar = T::decode_7594(buf)?;
-        if buf.len() + header.payload_length != remaining {
+        let mut fields = Header::decode_bytes(buf, true)?;
+        let tx = TxEip8141::decode(&mut fields)?;
+        let sidecar = T::decode_7594(&mut fields)?;
+        if !fields.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
         Ok(Self { tx, sidecar })
     }
 }
 
-impl<T: Decodable7594 + Clone> Decodable2718 for TxEip8141WithSidecar<T> {
+impl<T: Decodable7594> Decodable2718 for TxEip8141WithSidecar<T> {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
         if ty != FRAME_TX_TYPE {
             return Err(Eip2718Error::UnexpectedType(ty));
@@ -1004,97 +916,7 @@ impl<T: Decodable7594 + Clone> Decodable2718 for TxEip8141WithSidecar<T> {
 }
 
 impl<T: fmt::Debug + Send + Sync + 'static> Transaction for TxEip8141WithSidecar<T> {
-    fn frame_transaction(&self) -> Option<&TxEip8141> {
-        Some(&self.tx)
-    }
-
-    fn chain_id(&self) -> Option<ChainId> {
-        self.tx.chain_id()
-    }
-
-    fn nonce(&self) -> u64 {
-        self.tx.nonce()
-    }
-
-    fn gas_limit(&self) -> u64 {
-        self.tx.gas_limit()
-    }
-
-    fn gas_price(&self) -> Option<u128> {
-        self.tx.gas_price()
-    }
-
-    fn max_fee_per_gas(&self) -> u128 {
-        self.tx.max_fee_per_gas()
-    }
-
-    fn max_fee_per_gas_u256(&self) -> U256 {
-        self.tx.max_fee_per_gas_u256()
-    }
-
-    fn max_priority_fee_per_gas(&self) -> Option<u128> {
-        self.tx.max_priority_fee_per_gas()
-    }
-
-    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
-        self.tx.max_priority_fee_per_gas_u256()
-    }
-
-    fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        self.tx.max_fee_per_blob_gas()
-    }
-
-    fn max_fee_per_blob_gas_u256(&self) -> Option<U256> {
-        self.tx.max_fee_per_blob_gas_u256()
-    }
-
-    fn priority_fee_or_price(&self) -> u128 {
-        self.tx.priority_fee_or_price()
-    }
-
-    fn priority_fee_or_price_u256(&self) -> U256 {
-        self.tx.priority_fee_or_price_u256()
-    }
-
-    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
-        self.tx.effective_gas_price(base_fee)
-    }
-
-    fn effective_gas_price_u256(&self, base_fee: Option<u64>) -> U256 {
-        self.tx.effective_gas_price_u256(base_fee)
-    }
-
-    fn is_dynamic_fee(&self) -> bool {
-        self.tx.is_dynamic_fee()
-    }
-
-    fn kind(&self) -> TxKind {
-        self.tx.kind()
-    }
-
-    fn is_create(&self) -> bool {
-        self.tx.is_create()
-    }
-
-    fn value(&self) -> U256 {
-        self.tx.value()
-    }
-
-    fn input(&self) -> &Bytes {
-        self.tx.input()
-    }
-
-    fn access_list(&self) -> Option<&alloy_eips::eip2930::AccessList> {
-        self.tx.access_list()
-    }
-
-    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
-        self.tx.blob_versioned_hashes()
-    }
-
-    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
-        self.tx.authorization_list()
-    }
+    delegate_transaction!(self => &self.tx);
 }
 
 impl TxEip8141 {

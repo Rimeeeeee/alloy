@@ -183,8 +183,12 @@ pub(crate) use delegate_transaction;
 #[cfg(test)]
 mod tests {
     use crate::{
-        transaction::Either, Extended, Signed, Transaction, TxEip4844, TxEip4844Variant,
-        TxEip4844WithSidecar, Typed2718,
+        transaction::{
+            eip8141::{CachedFrameTransaction, TxEip8141Variant, TxEip8141WithSidecar},
+            Either,
+        },
+        Extended, Signed, Transaction, TxEip4844, TxEip4844Variant, TxEip4844WithSidecar,
+        TxEip8141, Typed2718,
     };
     use alloc::{vec, vec::Vec};
     use alloy_eips::{
@@ -332,6 +336,16 @@ mod tests {
 
     #[track_caller]
     fn assert_delegates(wrapper: &impl Transaction, inner: &impl Transaction) {
+        assert_eq!(wrapper.frame_transaction(), inner.frame_transaction());
+        assert_eq!(wrapper.max_fee_per_gas_u256(), inner.max_fee_per_gas_u256());
+        assert_eq!(wrapper.max_priority_fee_per_gas_u256(), inner.max_priority_fee_per_gas_u256());
+        assert_eq!(wrapper.max_fee_per_blob_gas_u256(), inner.max_fee_per_blob_gas_u256());
+        assert_eq!(wrapper.priority_fee_or_price_u256(), inner.priority_fee_or_price_u256());
+        assert_eq!(
+            wrapper.effective_gas_price_u256(Some(100)),
+            inner.effective_gas_price_u256(Some(100))
+        );
+        assert_eq!(wrapper.effective_tip_per_gas_u256(100), inner.effective_tip_per_gas_u256(100));
         assert_eq!(wrapper.chain_id(), inner.chain_id());
         assert_eq!(wrapper.nonce(), inner.nonce());
         assert_eq!(wrapper.gas_limit(), inner.gas_limit());
@@ -387,5 +401,21 @@ mod tests {
         assert_delegates(&with_sidecar, &tx);
         assert_delegates(&TxEip4844Variant::<()>::TxEip4844(tx.clone()), &tx);
         assert_delegates(&TxEip4844Variant::TxEip4844WithSidecar(with_sidecar), &tx);
+
+        let mut frame = TxEip8141 {
+            chain_id: 1,
+            nonce: 2,
+            sender: Address::with_last_byte(11),
+            blob_versioned_hashes: mock.blob_versioned_hashes,
+            ..Default::default()
+        };
+        frame.fees.max_fee = U256::MAX;
+        frame.fees.max_priority_fee_per_gas = U256::MAX;
+        let with_sidecar = TxEip8141WithSidecar::new(frame.clone(), ());
+        assert_delegates(&with_sidecar, &frame);
+        assert_delegates(&TxEip8141Variant::<()>::TxEip8141(frame.clone()), &frame);
+        assert_delegates(&TxEip8141Variant::from(with_sidecar.clone()), &frame);
+        assert_delegates(&CachedFrameTransaction::<()>::from(frame.clone()), &frame);
+        assert_delegates(&CachedFrameTransaction::from(with_sidecar), &frame);
     }
 }

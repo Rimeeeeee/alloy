@@ -551,7 +551,7 @@ impl Expander {
             let sealed = matches!(&variant.ty, syn::Type::Path(path)
                 if path.path.segments.last().is_some_and(|segment| segment.ident == "Sealed"));
             if sealed {
-                quote! { Self::#name(tx) => #alloy_primitives::keccak256(tx.encoded_2718()), }
+                quote! { Self::#name(tx) => tx.inner().trie_hash(), }
             } else {
                 quote! { Self::#name(tx) => tx.trie_hash(), }
             }
