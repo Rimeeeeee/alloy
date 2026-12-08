@@ -8,6 +8,7 @@ use alloy_eips::{
     eip2718::{Eip2718Error, Eip2718Result, IsTyped2718},
     eip4844::VERSIONED_HASH_VERSION_KZG,
     eip7594::{Decodable7594, Encodable7594, MAX_BLOBS_PER_TX_FUSAKA},
+    eip7623::tokens_in_calldata,
     eip7702::SignedAuthorization,
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
@@ -18,7 +19,6 @@ use alloy_eips::{
         validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
         TransactionFees,
     },
-    eip8250::MAX_NONCE_SEQ,
     Decodable2718, Encodable2718, Typed2718,
 };
 use alloy_primitives::{
@@ -169,15 +169,8 @@ impl Encodable for SigningFrames<'_> {
     }
 }
 
-/// Counts frame transaction calldata tokens.
-///
-/// Zero bytes count as one token and non-zero bytes count as four tokens.
-pub fn count_frame_data_tokens(data: &[u8]) -> u64 {
-    data.iter().fold(0u64, |acc, byte| acc.saturating_add(if *byte == 0 { 1 } else { 4 }))
-}
-
 #[cfg(any(test, feature = "arbitrary"))]
-fn arbitrary_nonce_keys(
+const fn arbitrary_nonce_keys(
     _u: &mut arbitrary::Unstructured<'_>,
 ) -> arbitrary::Result<Option<Vec<U256>>> {
     Ok(None)
@@ -1015,13 +1008,7 @@ impl TxEip8141 {
     pub fn encode_for_signing(&self, out: &mut dyn BufMut) {
         out.put_u8(Self::tx_type());
         let frames = SigningFrames(&self.frames);
-        let payload_length = self.chain_id.length()
-            + self.nonce_keys.as_ref().map_or(1, Encodable::length)
-            + self.nonce.length()
-            + self.sender.length()
-            + frames.length()
-            + self.fees.length()
-            + self.blob_versioned_hashes.length();
+        let payload_length = self.signing_payload_length();
         Header { list: true, payload_length }.encode(out);
         self.chain_id.encode(out);
         alloy_rlp::encode_list(self.nonce_keys.as_deref().unwrap_or_default(), out);
@@ -1034,15 +1021,19 @@ impl TxEip8141 {
 
     /// Returns the length of the EIP-8141 signature payload.
     pub fn payload_len_for_signature(&self) -> usize {
+        1 + Header { list: true, payload_length: self.signing_payload_length() }
+            .length_with_payload()
+    }
+
+    fn signing_payload_length(&self) -> usize {
         let frames = SigningFrames(&self.frames);
-        let payload_length = self.chain_id.length()
+        self.chain_id.length()
             + self.nonce_keys.as_ref().map_or(1, Encodable::length)
             + self.nonce.length()
             + self.sender.length()
             + frames.length()
             + self.fees.length()
-            + self.blob_versioned_hashes.length();
-        1 + Header { list: true, payload_length }.length_with_payload()
+            + self.blob_versioned_hashes.length()
     }
 
     /// Calculates the canonical EIP-8141 signature hash.
@@ -1175,20 +1166,11 @@ impl TxEip8141Ref<'_> {
     /// method only rejects malformed transactions that must not reach signing, pooling, or
     /// execution.
     pub fn validate(&self) -> Result<(), TxEip8141ValidationError> {
-        self.validate_inner()
-    }
-
-    /// Validates an unsigned envelope without executing its proof verifiers.
-    pub fn validate_unsigned(&self) -> Result<(), TxEip8141ValidationError> {
-        self.validate_inner()
-    }
-
-    fn validate_inner(&self) -> Result<(), TxEip8141ValidationError> {
         if self.nonce_keys.is_some_and(|keys| !keys.is_empty()) {
             return Err(TxEip8141ValidationError::NonceKeys("nonce keys must be empty"));
         }
         validate_frame_count(self.frames.len())?;
-        if self.nonce == MAX_NONCE_SEQ {
+        if self.nonce == u64::MAX {
             return Err(TxEip8141ValidationError::ExhaustedLegacyNonce);
         }
         validate_blobs(self.blob_versioned_hashes)?;
@@ -1238,10 +1220,10 @@ impl TxEip8141Ref<'_> {
         let frame_tokens = self.frames.iter().fold(0u64, |acc, frame| {
             let tokens = if frame.mode == FrameMode::Proof {
                 let split = frame.data.len().min(64);
-                count_frame_data_tokens(&frame.data[..split])
+                tokens_in_calldata(&frame.data[..split])
                     .saturating_add(((frame.data.len() - split) as u64).saturating_mul(4))
             } else {
-                count_frame_data_tokens(&frame.data)
+                tokens_in_calldata(&frame.data)
             };
             acc.saturating_add(tokens)
         });
@@ -2086,7 +2068,7 @@ mod tests {
             ..Default::default()
         };
 
-        let calldata_tokens = count_frame_data_tokens(&[0, 1, 2]);
+        let calldata_tokens = tokens_in_calldata(&[0, 1, 2]);
         let calldata_len = 3;
         let expected = FRAME_TX_INTRINSIC_COST
             + 2 * FRAME_TX_PER_FRAME_COST

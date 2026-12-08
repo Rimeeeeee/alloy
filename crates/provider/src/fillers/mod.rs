@@ -1251,7 +1251,6 @@ mod tests {
             chain_id: Some(1),
             nonce: Some(7),
             frames: Some(vec![alloy_eips::eip8141::Frame::default().into()]),
-            signatures: Some(vec![]),
             max_fee: Some(U256::from(1_000_000)),
             max_priority_fee_per_gas: Some(1),
             sidecar: Some(sidecar.into()),

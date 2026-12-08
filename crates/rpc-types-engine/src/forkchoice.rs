@@ -197,7 +197,7 @@ impl ssz::Decode for ForkchoiceUpdated {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ssz"))]
 mod tests {
     use super::*;
 

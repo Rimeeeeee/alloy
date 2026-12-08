@@ -1,6 +1,8 @@
 //! Frame transaction request fields.
 
-use alloy_eips::eip8141::{Frame, FrameAddress, FrameLimits, FrameMode};
+use alloy_eips::eip8141::{
+    protocol_proof_length, Frame, FrameAddress, FrameLimits, FrameMode, PROOF_CLAIM_LENGTH,
+};
 use alloy_primitives::{Bytes, U256};
 
 /// A frame whose omitted gas limits must be filled before consensus encoding.
@@ -45,6 +47,17 @@ pub struct FrameRequest {
     pub data: Bytes,
 }
 
+impl FrameRequest {
+    /// Returns the missing witness length for a claim-only protocol proof placeholder.
+    /// Returns zero for non-proof frames, contract verifiers, and supplied witnesses.
+    pub fn missing_protocol_proof_bytes(&self) -> usize {
+        if self.mode != FrameMode::Proof || self.data.len() != PROOF_CLAIM_LENGTH {
+            return 0;
+        }
+        self.target.address().and_then(protocol_proof_length).unwrap_or_default()
+    }
+}
+
 impl From<Frame> for FrameRequest {
     fn from(frame: Frame) -> Self {
         Self {
@@ -77,12 +90,25 @@ impl TryFrom<FrameRequest> for Frame {
     }
 }
 
-#[cfg(all(test, feature = "serde"))]
+#[cfg(feature = "serde")]
+const fn is_sender(target: &FrameAddress) -> bool {
+    target.is_empty()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_eips::eip8141::{
+        LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER, P256_SIGNATURE_LENGTH, P256_VERIFIER,
+        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+    };
+    use alloy_primitives::Address;
+
+    #[cfg(feature = "serde")]
     use serde_json::json;
 
     #[test]
+    #[cfg(feature = "serde")]
     fn omitted_limits_stay_distinct_from_zero() {
         let omitted: FrameRequest = serde_json::from_value(json!({"mode":"0x1"})).unwrap();
         assert_eq!(omitted.execution_gas, None);
@@ -98,9 +124,31 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(zero).unwrap()["executionGas"], "0x0");
     }
-}
 
-#[cfg(feature = "serde")]
-const fn is_sender(target: &FrameAddress) -> bool {
-    target.is_empty()
+    #[test]
+    fn proof_placeholders_preserve_witnesses_and_report_missing_bytes() {
+        for (target, length) in [
+            (SECP256K1_VERIFIER, SECP256K1_SIGNATURE_LENGTH),
+            (P256_VERIFIER, P256_SIGNATURE_LENGTH),
+            (LEANSPHINCS_VERIFIER, LEANSPHINCS_SIGNATURE_LENGTH),
+            (Address::repeat_byte(7), 0),
+        ] {
+            for supplied in [false, true] {
+                let frame = FrameRequest {
+                    mode: FrameMode::Proof,
+                    target: target.into(),
+                    data: Bytes::from(vec![1; PROOF_CLAIM_LENGTH + usize::from(supplied) * length]),
+                    ..Default::default()
+                };
+                let missing = if supplied { 0 } else { length };
+                assert_eq!(frame.missing_protocol_proof_bytes(), missing);
+                let mut request =
+                    crate::TransactionRequest { frames: Some(vec![frame]), ..Default::default() };
+                assert_eq!(request.has_frame_proofs(), missing == 0);
+                request.frames.as_mut().unwrap()[0].mode = FrameMode::Sender;
+                assert!(!request.has_frame_proofs());
+                assert_eq!(request.frames.as_ref().unwrap()[0].missing_protocol_proof_bytes(), 0);
+            }
+        }
+    }
 }

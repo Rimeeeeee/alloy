@@ -15,7 +15,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip7702::SignedAuthorization,
-    eip8141::{Frame, TransactionFees},
+    eip8141::{Frame, FrameMode, TransactionFees},
 };
 use alloy_network_primitives::{TransactionBuilder4844, TransactionBuilder7702};
 use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, B256, U256};
@@ -730,7 +730,7 @@ impl TransactionRequest {
         })
     }
 
-    fn validate_8141_fields(&self, allow_placeholders: bool) -> Result<FrameFields, &'static str> {
+    fn validate_8141_fields(&self) -> Result<FrameFields, &'static str> {
         if self.max_fee_per_gas.is_some() || self.max_fee_per_blob_gas.is_some() {
             return Err("per-resource fee caps are invalid for EIP-8141");
         }
@@ -768,11 +768,7 @@ impl TransactionRequest {
             fees: &fees,
             blob_versioned_hashes: &hashes,
         };
-        if allow_placeholders {
-            transaction.validate_unsigned().map_err(frame_validation_error)?;
-        } else {
-            transaction.validate().map_err(frame_validation_error)?;
-        }
+        transaction.validate().map_err(frame_validation_error)?;
         Ok(FrameFields {
             fees,
             hashes: match hashes {
@@ -785,7 +781,7 @@ impl TransactionRequest {
 
     /// Builds the canonical frame transaction. Use the sidecar builder for raw submission.
     pub fn build_8141(self) -> Result<TxEip8141, ValueError<Self>> {
-        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields(false) {
+        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
             Ok(fields) => fields,
             Err(error) => return Err(ValueError::new(self, error)),
         };
@@ -816,7 +812,7 @@ impl TransactionRequest {
     pub fn build_8141_with_sidecar(
         mut self,
     ) -> Result<TxEip8141WithSidecar<BlobTransactionSidecarEip7594>, ValueError<Self>> {
-        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields(false) {
+        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
             Ok(fields) => fields,
             Err(error) => return Err(ValueError::new(self, error)),
         };
@@ -1209,7 +1205,17 @@ impl TransactionRequest {
     /// Checks frame request completeness and structure, returning the first missing or invalid
     /// field.
     pub fn complete_8141(&self) -> Result<(), Vec<&'static str>> {
-        self.validate_8141_fields(false).map(|_| ()).map_err(|error| vec![error])
+        self.validate_8141_fields().map(|_| ()).map_err(|error| vec![error])
+    }
+
+    /// Returns whether proof data requires preserving fields covered by the signing hash.
+    /// Only claim-only protocol proof placeholders allow transaction filling.
+    pub fn has_frame_proofs(&self) -> bool {
+        self.frames.as_deref().is_some_and(|frames| {
+            frames.iter().any(|frame| {
+                frame.mode == FrameMode::Proof && frame.missing_protocol_proof_bytes() == 0
+            })
+        })
     }
 
     /// Check if all necessary keys are present to build a legacy transaction,
@@ -1307,7 +1313,7 @@ impl TransactionRequest {
         self,
     ) -> Result<alloy_consensus::EthereumTxEnvelope<TxEip4844>, ValueError<Self>> {
         if self.preferred_type() == TxType::Eip8141 {
-            let FrameFields { fees, hashes, frames } = match self.validate_8141_fields(true) {
+            let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
                 Ok(fields) => fields,
                 Err(error) => return Err(ValueError::new(self, error)),
             };
@@ -2230,7 +2236,7 @@ where
     })
 }
 
-fn frame_validation_error(
+const fn frame_validation_error(
     error: alloy_consensus::transaction::eip8141::TxEip8141ValidationError,
 ) -> &'static str {
     use alloy_consensus::transaction::eip8141::TxEip8141ValidationError as Error;

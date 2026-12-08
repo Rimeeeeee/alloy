@@ -192,16 +192,20 @@ pub enum FrameSimulationPrefixShape {
 impl FrameSimulationPrefixShape {
     /// Classifies a structurally recognized validation prefix.
     ///
-    /// An optional expiry verifier is excluded from the shape. The indices are supplied as
-    /// metadata rather than a concrete policy type so this shared RPC type does not depend on a
-    /// node's transaction-pool implementation.
+    /// Leading proof frames and an optional expiry verifier are excluded from the shape. The
+    /// indices are supplied as metadata rather than a concrete policy type so this shared RPC
+    /// type does not depend on a node's transaction-pool implementation.
     pub const fn from_validation_prefix(
         prefix_end: usize,
+        proof_count: usize,
         deploy_index: Option<usize>,
         expiry_index: Option<usize>,
     ) -> Option<Self> {
         let leading_expiry_frame = if expiry_index.is_some() { 1 } else { 0 };
-        match (deploy_index.is_some(), prefix_end.saturating_sub(leading_expiry_frame)) {
+        match (
+            deploy_index.is_some(),
+            prefix_end.saturating_sub(proof_count).saturating_sub(leading_expiry_frame),
+        ) {
             (false, 1) => Some(Self::SelfVerify),
             (true, 2) => Some(Self::DeploySelfVerify),
             (false, 2) => Some(Self::OnlyVerifyPay),
@@ -462,23 +466,28 @@ mod tests {
 
     #[test]
     fn frame_simulation_prefix_shape_classifies_expiry_adjusted_prefixes() {
-        assert_eq!(
-            FrameSimulationPrefixShape::from_validation_prefix(1, None, None),
-            Some(FrameSimulationPrefixShape::SelfVerify)
-        );
-        assert_eq!(
-            FrameSimulationPrefixShape::from_validation_prefix(3, Some(1), Some(0)),
-            Some(FrameSimulationPrefixShape::DeploySelfVerify)
-        );
-        assert_eq!(
-            FrameSimulationPrefixShape::from_validation_prefix(2, None, None),
-            Some(FrameSimulationPrefixShape::OnlyVerifyPay)
-        );
-        assert_eq!(
-            FrameSimulationPrefixShape::from_validation_prefix(4, Some(1), Some(0)),
-            Some(FrameSimulationPrefixShape::DeployOnlyVerifyPay)
-        );
-        assert_eq!(FrameSimulationPrefixShape::from_validation_prefix(4, None, None), None);
+        for proofs in 0..=2 {
+            for expiry in [false, true] {
+                let start = proofs + usize::from(expiry);
+                for (length, deploy, expected) in [
+                    (1, false, FrameSimulationPrefixShape::SelfVerify),
+                    (2, true, FrameSimulationPrefixShape::DeploySelfVerify),
+                    (2, false, FrameSimulationPrefixShape::OnlyVerifyPay),
+                    (3, true, FrameSimulationPrefixShape::DeployOnlyVerifyPay),
+                ] {
+                    assert_eq!(
+                        FrameSimulationPrefixShape::from_validation_prefix(
+                            start + length,
+                            proofs,
+                            deploy.then_some(start),
+                            expiry.then_some(proofs),
+                        ),
+                        Some(expected),
+                    );
+                }
+            }
+        }
+        assert_eq!(FrameSimulationPrefixShape::from_validation_prefix(4, 0, None, None), None);
     }
 
     #[test]
