@@ -232,6 +232,12 @@ mod tests {
     #[test]
     fn forwards_the_parsed_simulation_fields() {
         let input = r#"{"$serde_json::private::RawValue":"metadata","blockStateCalls":[{"calls":[]}],"validation":true}"#;
+        assert_eq!(
+            serde_json::from_str::<RawSimulatePayload>(input).unwrap_err().to_string(),
+            "unsupported nesting of RawValue at line 1 column 2"
+        );
+
+        let input = r#"{"metadata":"ignored","blockStateCalls":[{"calls":[]}],"validation":true}"#;
         let wrapped: RawSimulatePayload = serde_json::from_str(input).unwrap();
         assert_eq!(serde_json::to_string(&wrapped).unwrap(), input);
 
