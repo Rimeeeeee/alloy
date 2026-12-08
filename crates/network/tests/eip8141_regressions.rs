@@ -7,7 +7,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip7594::BlobTransactionSidecarEip7594,
-    eip8141::{Frame, FrameReceiptPayload, TransactionFees},
+    eip8141::{Frame, FrameMode, FrameReceiptPayload, TransactionFees},
     Decodable2718, Encodable2718,
 };
 use alloy_network::{AnyReceiptEnvelope, AnyTxEnvelope, Ethereum, NetworkTransactionBuilder};
