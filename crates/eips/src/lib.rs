@@ -70,6 +70,3 @@ pub mod eip8250;
 pub mod eip8272;
 
 pub mod eip8282;
-
-/// Optional assertion selectors; fork activation is selected by the execution client.
-pub mod eip7906;

@@ -15,8 +15,8 @@ use alloy_eips::{
             FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST,
             FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN, FRAME_TX_TYPE, MAX_FRAMES, TX_VALUE_COST,
         },
-        has_valid_assertion_suffix, validate_proof_prefix, ApprovalScope, Eip8141Error, Frame,
-        FrameLimits, FrameMode, TransactionFees,
+        validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
+        TransactionFees,
     },
     eip8250::MAX_NONCE_SEQ,
     Decodable2718, Encodable2718, Typed2718,
@@ -40,9 +40,6 @@ pub enum TxEip8141ValidationError {
     /// An empty nonce key list selects an exhausted legacy account nonce.
     #[error("account nonce is exhausted")]
     ExhaustedLegacyNonce,
-    /// Assertion frames must form a contiguous trailing suffix.
-    #[error("EIP-7906 ASSERT frames must form a trailing suffix")]
-    AssertionSuffix,
     /// The transaction exceeds the per-transaction blob limit.
     #[error("expected at most {MAX_BLOBS_PER_TX_FUSAKA} blobs, got {0}")]
     BlobCount(usize),
@@ -1514,9 +1511,6 @@ fn validate_blobs(hashes: &[B256]) -> Result<(), TxEip8141ValidationError> {
 
 /// Checks frame fields and the rules that depend on surrounding frames.
 fn validate_frames(frames: &[Frame], sender: Address) -> Result<(), TxEip8141ValidationError> {
-    if !has_valid_assertion_suffix(frames) {
-        return Err(TxEip8141ValidationError::AssertionSuffix);
-    }
     let mut frame_gas = 0;
     let mut seen_expiry_verifier = false;
     let mut previous_atomic = false;
@@ -1564,8 +1558,8 @@ fn validate_atomic_batch(
 
     let atomic = frame.is_atomic_batch();
     if atomic
-        && (matches!(frame.mode, FrameMode::Verify | FrameMode::Assert)
-            || next.is_none_or(|next| matches!(next.mode, FrameMode::Verify | FrameMode::Assert)))
+        && (frame.mode == FrameMode::Verify
+            || next.is_none_or(|next| next.mode == FrameMode::Verify))
     {
         return Err(Error::AtomicBatch { index });
     }
@@ -1845,65 +1839,6 @@ mod tests {
         tx.frames[1].flags = 0;
         tx.frames[1].mode = FrameMode::Verify;
         assert!(tx.validate().is_err());
-    }
-
-    #[test]
-    fn validates_assertion_suffix_constraints() {
-        let assertion = Frame { mode: FrameMode::Assert, ..Default::default() };
-        let mut tx = valid_tx();
-        tx.frames.push(assertion.clone());
-        assert!(tx.validate().is_ok());
-
-        tx.frames.push(Frame::default());
-        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::AssertionSuffix));
-
-        tx.frames = vec![Frame::default(), Frame { flags: ATOMIC_BATCH_FLAG, ..assertion }];
-        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::AtomicBatch { index: 1 }));
-    }
-
-    #[test]
-    fn rejects_atomic_batches_ending_on_assertion_after_wire_roundtrip() {
-        for mode in [FrameMode::Default, FrameMode::Sender] {
-            for prefix in [false, true] {
-                for flags in 0..=3 {
-                    let mut frames = if prefix { vec![Frame::default()] } else { vec![] };
-                    frames.extend([
-                        Frame { mode, flags: ATOMIC_BATCH_FLAG, ..Default::default() },
-                        Frame { mode: FrameMode::Assert, flags, ..Default::default() },
-                    ]);
-                    let tx = TxEip8141 { frames, ..Default::default() };
-                    let reason =
-                        TxEip8141ValidationError::AtomicBatch { index: usize::from(prefix) };
-                    assert_eq!(tx.validate(), Err(reason));
-                    assert_eq!(tx.as_frame_ref().validate_unsigned(), Err(reason));
-
-                    // Wire decoding preserves fields; structural validation rejects the boundary.
-                    let decoded = TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap();
-                    assert_eq!(decoded, tx);
-                    assert_eq!(decoded.validate(), Err(reason));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn accepts_closed_atomic_batch_before_assertion_suffix_after_wire_roundtrip() {
-        let tx = TxEip8141 {
-            frames: vec![
-                Frame { flags: ApprovalScope::ExecutionAndPayment.into(), ..Default::default() },
-                Frame { flags: ATOMIC_BATCH_FLAG, ..Default::default() },
-                Frame { mode: FrameMode::Sender, flags: ATOMIC_BATCH_FLAG, ..Default::default() },
-                Frame { mode: FrameMode::Sender, ..Default::default() },
-                Frame { mode: FrameMode::Assert, flags: 3, ..Default::default() },
-                Frame { mode: FrameMode::Assert, ..Default::default() },
-            ],
-            ..Default::default()
-        };
-        assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.as_frame_ref().validate_unsigned(), Ok(()));
-        let decoded = TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap();
-        assert_eq!(decoded, tx);
-        assert_eq!(decoded.validate(), Ok(()));
     }
 
     #[test]
@@ -2209,27 +2144,6 @@ mod upstream_tests {
 
     fn valid_tx() -> TxEip8141 {
         TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }
-    }
-
-    #[test]
-    fn assertion_suffix_and_atomic_boundaries() {
-        let assertion = Frame { mode: FrameMode::Assert, ..Default::default() };
-        assert_eq!(validate_frames(&[Frame::default(), assertion.clone()], Address::ZERO), Ok(()));
-        assert_eq!(
-            validate_frames(&[assertion.clone(), Frame::default()], Address::ZERO),
-            Err(TxEip8141ValidationError::AssertionSuffix)
-        );
-        assert_eq!(
-            validate_frames(
-                &[Frame { flags: 4, ..Default::default() }, assertion.clone()],
-                Address::ZERO
-            ),
-            Err(TxEip8141ValidationError::AtomicBatch { index: 0 })
-        );
-        assert_eq!(
-            validate_frames(&[Frame { flags: 4, ..assertion }], Address::ZERO),
-            Err(TxEip8141ValidationError::AtomicBatch { index: 0 })
-        );
     }
 
     #[test]

@@ -2238,7 +2238,6 @@ fn frame_validation_error(
         Error::NonceKeys(reason) => reason,
         Error::FrameCount(_) => "EIP-8141 transaction must contain between 1 and 64 frames",
         Error::ExhaustedLegacyNonce => "account nonce is exhausted",
-        Error::AssertionSuffix => "EIP-7906 ASSERT frames must form a trailing suffix",
         Error::BlobCount(_) => "too many blob versioned hashes",
         Error::BlobVersion { .. } => "invalid EIP-4844 versioned hash",
         Error::Proof(_) => "invalid EIP-8141 proof prefix",
