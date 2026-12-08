@@ -269,9 +269,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip7928"
-version = "0.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a12e1dc70236cfb8e79b96dd8544aed47c39e2f45dc6b51c3703e969e052faa"
+version = "0.4.13"
+source = "git+https://github.com/Rimeeeeee/eips?rev=0011037746cad4b9e492d34c15baaa534caf062f#0011037746cad4b9e492d34c15baaa534caf062f"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -285,8 +284,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip8141"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a572d235bdc2034d1d25d12116f6ce12210cbff7e9ab987763f0f3d2bfcbf82"
+source = "git+https://github.com/Rimeeeeee/eips?rev=0011037746cad4b9e492d34c15baaa534caf062f#0011037746cad4b9e492d34c15baaa534caf062f"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",

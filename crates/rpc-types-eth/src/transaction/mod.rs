@@ -63,7 +63,7 @@ pub struct Transaction<T = TxEnvelope> {
     pub transaction_index: Option<u64>,
 
     /// Deprecated effective gas price value.
-    pub effective_gas_price: Option<u128>,
+    pub effective_gas_price: Option<U256>,
 
     /// The Unix block_timestamp (in seconds) when the block containing this transaction was mined.
     ///
@@ -194,11 +194,11 @@ where
         } = tx_info;
         let effective_gas_price = base_fee
             .map(|base_fee| {
-                tx.effective_tip_per_gas(base_fee)
+                tx.effective_tip_per_gas_u256(base_fee)
                     .unwrap_or_default()
-                    .saturating_add(base_fee as u128)
+                    .saturating_add(U256::from(base_fee))
             })
-            .unwrap_or_else(|| tx.max_fee_per_gas());
+            .unwrap_or_else(|| tx.max_fee_per_gas_u256());
 
         Self {
             inner: tx,
@@ -248,7 +248,13 @@ where
 impl<Eip4844> Transaction<EthereumTxEnvelope<Eip4844>> {
     /// Consumes the transaction and returns it as [`Signed`] with [`EthereumTypedTransaction`] as
     /// the transaction type.
-    pub fn into_signed(self) -> Signed<EthereumTypedTransaction<Eip4844>>
+    /// Returns an error for a frame transaction, which has no outer signature.
+    pub fn into_signed(
+        self,
+    ) -> Result<
+        Signed<EthereumTypedTransaction<Eip4844>>,
+        alloy_consensus::error::ValueError<EthereumTxEnvelope<Eip4844>>,
+    >
     where
         EthereumTypedTransaction<Eip4844>: From<Eip4844>,
     {
@@ -256,11 +262,18 @@ impl<Eip4844> Transaction<EthereumTxEnvelope<Eip4844>> {
     }
 
     /// Consumes the transaction and returns it a [`Recovered`] signed [`EthereumTypedTransaction`].
-    pub fn into_signed_recovered(self) -> Recovered<Signed<EthereumTypedTransaction<Eip4844>>>
+    /// Returns an error for a frame transaction, which has no outer signature.
+    pub fn into_signed_recovered(
+        self,
+    ) -> Result<
+        Recovered<Signed<EthereumTypedTransaction<Eip4844>>>,
+        alloy_consensus::error::ValueError<EthereumTxEnvelope<Eip4844>>,
+    >
     where
         EthereumTypedTransaction<Eip4844>: From<Eip4844>,
     {
-        self.inner.map(|tx| tx.into_signed())
+        let (tx, signer) = self.inner.into_parts();
+        tx.into_signed().map(|tx| Recovered::new_unchecked(tx, signer))
     }
 }
 
@@ -368,17 +381,47 @@ where
     }
 }
 
-impl<Eip4844> From<Transaction<EthereumTxEnvelope<Eip4844>>>
+impl<Eip4844> TryFrom<Transaction<EthereumTxEnvelope<Eip4844>>>
     for Signed<EthereumTypedTransaction<Eip4844>>
 where
     EthereumTypedTransaction<Eip4844>: From<Eip4844>,
 {
-    fn from(tx: Transaction<EthereumTxEnvelope<Eip4844>>) -> Self {
+    type Error = alloy_consensus::error::ValueError<EthereumTxEnvelope<Eip4844>>;
+
+    fn try_from(tx: Transaction<EthereumTxEnvelope<Eip4844>>) -> Result<Self, Self::Error> {
         tx.into_signed()
     }
 }
 
 impl<T: TransactionTrait> TransactionTrait for Transaction<T> {
+    fn frame_transaction(&self) -> Option<&alloy_consensus::TxEip8141> {
+        self.inner.frame_transaction()
+    }
+
+    fn max_fee_per_gas_u256(&self) -> U256 {
+        self.inner.max_fee_per_gas_u256()
+    }
+
+    fn max_priority_fee_per_gas_u256(&self) -> Option<U256> {
+        self.inner.max_priority_fee_per_gas_u256()
+    }
+
+    fn max_fee_per_blob_gas_u256(&self) -> Option<U256> {
+        self.inner.max_fee_per_blob_gas_u256()
+    }
+
+    fn priority_fee_or_price_u256(&self) -> U256 {
+        self.inner.priority_fee_or_price_u256()
+    }
+
+    fn effective_gas_price_u256(&self, base_fee: Option<u64>) -> U256 {
+        self.inner.effective_gas_price_u256(base_fee)
+    }
+
+    fn effective_tip_per_gas_u256(&self, base_fee: u64) -> Option<U256> {
+        self.inner.effective_tip_per_gas_u256(base_fee)
+    }
+
     fn chain_id(&self) -> Option<ChainId> {
         self.inner.chain_id()
     }
@@ -487,11 +530,7 @@ mod tx_serde {
     //! This is needed because we might need to deserialize the `gasPrice` field into both
     //! [`crate::Transaction::effective_gas_price`] and [`alloy_consensus::TxLegacy::gas_price`].
     //!
-    //! Additionally, during deserialization this module handles the case where the `gasPrice` field
-    //! is larger than `u128::MAX` by saturating it to `u128::MAX`. This is known to happen on
-    //! some networks.
-    //!
-    //! See <https://github.com/alloy-rs/alloy/issues/2842> for example.
+    //! Derived prices retain their full width; legacy prices remain part of the inner transaction.
 
     use super::*;
     use alloy_primitives::U256;
@@ -505,9 +544,8 @@ mod tx_serde {
         pub effective_gas_price: Option<U256>,
     }
 
-    /// Serializes with `T = &Inner` to avoid cloning the transaction, deserializes with an owned
-    /// `T`.
-    #[derive(Serialize, Deserialize)]
+    /// Serializes using a borrowed inner transaction.
+    #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub(crate) struct TransactionSerdeHelper<T> {
         #[serde(flatten)]
@@ -519,7 +557,8 @@ mod tx_serde {
         #[serde(default, with = "alloy_serde::quantity::opt")]
         transaction_index: Option<u64>,
         /// Sender
-        from: Address,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<Address>,
 
         #[serde(flatten)]
         gas_price: MaybeGasPrice,
@@ -531,23 +570,62 @@ mod tx_serde {
         block_timestamp: Option<u64>,
     }
 
+    impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for TransactionSerdeHelper<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Metadata {
+                from: Address,
+                block_hash: Option<BlockHash>,
+                #[serde(default, with = "alloy_serde::quantity::opt")]
+                block_number: Option<u64>,
+                #[serde(default, with = "alloy_serde::quantity::opt")]
+                transaction_index: Option<u64>,
+                #[serde(default, with = "alloy_serde::quantity::opt")]
+                block_timestamp: Option<u64>,
+                #[serde(flatten)]
+                gas_price: MaybeGasPrice,
+            }
+            let mut value = serde_json::Value::deserialize(deserializer)?;
+            let metadata: Metadata =
+                serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?;
+            if let Some(fields) = value.as_object_mut() {
+                for field in ["blockHash", "blockNumber", "transactionIndex", "blockTimestamp"] {
+                    fields.remove(field);
+                }
+                if fields.get("type").and_then(serde_json::Value::as_str) != Some("0x6") {
+                    fields.remove("from");
+                }
+            }
+            let inner = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(Self {
+                inner,
+                from: Some(metadata.from),
+                block_hash: metadata.block_hash,
+                block_number: metadata.block_number,
+                transaction_index: metadata.transaction_index,
+                block_timestamp: metadata.block_timestamp,
+                gas_price: metadata.gas_price,
+            })
+        }
+    }
+
     impl<T: TransactionTrait + Serialize> Serialize for Transaction<T> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let inner = self.inner.inner();
 
             // If inner transaction has its own `gasPrice` don't serialize it in the helper.
-            let effective_gas_price = if inner.gas_price().is_none() {
-                self.effective_gas_price.map(U256::from)
-            } else {
-                None
-            };
+            let effective_gas_price =
+                if inner.gas_price().is_none() { self.effective_gas_price } else { None };
 
+            let from =
+                if inner.frame_transaction().is_some() { None } else { Some(self.inner.signer()) };
             TransactionSerdeHelper {
                 inner,
                 block_hash: self.block_hash,
                 block_number: self.block_number,
                 transaction_index: self.transaction_index,
-                from: self.inner.signer(),
+                from,
                 gas_price: MaybeGasPrice { effective_gas_price },
                 block_timestamp: self.block_timestamp,
             }
@@ -569,14 +647,15 @@ mod tx_serde {
                 block_timestamp,
             } = value;
 
-            // Try to get `gasPrice` field from inner envelope or from `MaybeGasPrice` (making
-            // sure to saturate when converting to u128), otherwise return error.
-            let effective_gas_price = inner
-                .gas_price()
-                .or_else(|| gas_price.effective_gas_price.map(|g| g.saturating_to()));
+            // Legacy envelopes carry their own gas price; dynamic prices come from metadata.
+            let effective_gas_price =
+                inner.gas_price().map(U256::from).or(gas_price.effective_gas_price);
 
             Ok(Self {
-                inner: Recovered::new_unchecked(inner, from),
+                inner: Recovered::new_unchecked(
+                    inner,
+                    from.ok_or_else(|| serde::de::Error::missing_field("from"))?,
+                ),
                 block_hash,
                 block_number,
                 transaction_index,
@@ -591,8 +670,12 @@ mod tx_serde {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "serde")]
+    use alloy_consensus::SignableTransaction;
+    #[cfg(feature = "serde")]
+    use alloy_primitives::Signature;
     #[test]
-    fn from_transaction_saturates_full_width_frame_fee_estimate() {
+    fn from_transaction_preserves_full_width_frame_fee_estimate() {
         use alloy_consensus::TxEip8141;
         use alloy_eips::eip8141::Frame;
         use alloy_primitives::U256;
@@ -600,14 +683,14 @@ mod tests {
         let mut tx = TxEip8141 { frames: vec![Frame::default()], ..Default::default() };
         tx.fees.max_fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(tx.gas_limit());
         tx.fees.max_priority_fee_per_gas = U256::MAX;
-        let expected = tx.effective_gas_price(Some(1));
+        let expected = tx.effective_gas_price_u256(Some(1));
         assert_eq!(tx.effective_tip_per_gas(1), Some(u128::MAX));
         let rpc = Transaction::from_transaction(
             Recovered::new_unchecked(tx, Address::ZERO),
             TransactionInfo::default().with_base_fee(1),
         );
         assert_eq!(rpc.effective_gas_price, Some(expected));
-        assert_eq!(expected, u128::MAX);
+        assert_eq!(expected, U256::from(u128::MAX) + U256::from(1));
         assert_eq!(rpc.effective_tip_per_gas(1), Some(u128::MAX));
     }
 
@@ -624,11 +707,14 @@ mod tests {
             };
             let rpc =
                 Transaction::from_transaction(Recovered::new_unchecked(tx, Address::ZERO), info);
-            assert_eq!(rpc.effective_gas_price, Some(expected));
+            assert_eq!(rpc.effective_gas_price, Some(U256::from(expected)));
             let tx = TxLegacy { gas_price: 100, ..Default::default() };
             let rpc =
                 Transaction::from_transaction(Recovered::new_unchecked(tx, Address::ZERO), info);
-            assert_eq!(rpc.effective_gas_price, Some(base.map_or(100, |b| u128::from(b).max(100))));
+            assert_eq!(
+                rpc.effective_gas_price,
+                Some(U256::from(base.map_or(100, |b| u128::from(b).max(100))))
+            );
         }
         let tx = TxEip1559 {
             max_fee_per_gas: u128::MAX,
@@ -639,7 +725,7 @@ mod tests {
             Recovered::new_unchecked(tx, Address::ZERO),
             TransactionInfo::default().with_base_fee(u64::MAX),
         );
-        assert_eq!(rpc.effective_gas_price, Some(u128::MAX));
+        assert_eq!(rpc.effective_gas_price, Some(U256::from(u128::MAX)));
     }
 
     #[allow(unused)]
@@ -701,11 +787,47 @@ mod tests {
 
         let blob_tx = serde_json::from_str::<Transaction>(blob_rpc_tx).unwrap();
         assert_eq!(blob_tx.block_number, Some(3));
-        assert_eq!(blob_tx.effective_gas_price, Some(0x281d620e));
+        assert_eq!(blob_tx.effective_gas_price, Some(U256::from(0x281d620e)));
 
         let legacy_tx = serde_json::from_str::<Transaction>(legacy_rpc_tx).unwrap();
         assert_eq!(legacy_tx.block_number, Some(4));
-        assert_eq!(legacy_tx.effective_gas_price, Some(0x23237dee));
+        assert_eq!(legacy_tx.effective_gas_price, Some(U256::from(0x23237deeu64)));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn ordinary_response_prices_keep_quantity_json() {
+        let sender = Address::repeat_byte(1);
+        for (transaction, expected) in [
+            (
+                TxEnvelope::Legacy(
+                    TxLegacy { gas_price: 5, ..Default::default() }
+                        .into_signed(Signature::test_signature()),
+                ),
+                "0x5",
+            ),
+            (
+                TxEnvelope::Eip1559(
+                    TxEip1559 {
+                        max_fee_per_gas: 10,
+                        max_priority_fee_per_gas: 2,
+                        ..Default::default()
+                    }
+                    .into_signed(Signature::test_signature()),
+                ),
+                "0x3",
+            ),
+        ] {
+            let rpc = Transaction::from_transaction(
+                Recovered::new_unchecked(transaction, sender),
+                TransactionInfo { base_fee: Some(1), ..Default::default() },
+            );
+            let encoded = serde_json::to_string(&rpc).unwrap();
+            assert_eq!(encoded.matches("\"gasPrice\":").count(), 1);
+            let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(value["gasPrice"], expected);
+            assert_eq!(serde_json::from_value::<Transaction>(value).unwrap(), rpc);
+        }
     }
 
     #[test]
@@ -714,14 +836,14 @@ mod tests {
         // Legacy: `gasPrice` comes from the inner transaction.
         let legacy = r#"{"blockHash":"0x7e5d03caac4eb2b613ae9c919ef3afcc8ed0e384f31ee746381d3c8739475d2a","blockNumber":"0x4","transactionIndex":"0x0","from":"0x7435ed30a8b4aeb0877cef0c6e8cffe834eb865f","gas":"0x5208","gasPrice":"0x23237dee","hash":"0x3f38cdc805c02e152bfed34471a3a13a786fed436b3aec0c3eca35d23e2cdd2c","input":"0x","nonce":"0xc","to":"0x4dde844b71bcdf95512fb4dc94e84fb67b512ed8","value":"0x1","type":"0x0","chainId":"0xc72dd9d5e883e","v":"0x18e5bb3abd10a0","r":"0x3d61f5d7e93eecd0669a31eb640ab3349e9e5868a44c2be1337c90a893b51990","s":"0xc55f44ba123af37d0e73ed75e578647c3f473805349936f64ea902ea9e03bc7"}"#;
         let tx = serde_json::from_str::<Transaction>(legacy).unwrap();
-        assert_eq!(tx.effective_gas_price, Some(0x23237dee));
+        assert_eq!(tx.effective_gas_price, Some(U256::from(0x23237deeu64)));
         let value = serde_json::to_value(&tx).unwrap();
         assert_eq!(value, serde_json::from_str::<serde_json::Value>(legacy).unwrap());
 
         // EIP-1559: `gasPrice` is the effective gas price.
         let eip1559 = r#"{"blockHash":"0x883f974b17ca7b28cb970798d1c80f4d4bb427473dc6d39b2a7fe24edc02902d","blockNumber":"0xe26e6d","transactionIndex":"0xad","from":"0x3cf412d970474804623bb4e3a42de13f9bca5436","gas":"0x46a02","gasPrice":"0x50101df3a","maxFeePerGas":"0x7fc1a20a8","maxPriorityFeePerGas":"0x59682f00","hash":"0x0e07d8b53ed3d91314c80e53cf25bcde02084939395845cbb625b029d568135c","input":"0x","nonce":"0x16d","to":"0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45","value":"0x4a6ed55bbcc180","type":"0x2","accessList":[],"chainId":"0x1","v":"0x0","r":"0x7f2153019a74025d83a73effdd91503ceecefac7e35dd933adc1901c875539aa","s":"0x334ab2f714796d13c825fddf12aad01438db3a8152b2fe3ef7827707c25ecab3","yParity":"0x0"}"#;
         let tx = serde_json::from_str::<Transaction>(eip1559).unwrap();
-        assert_eq!(tx.effective_gas_price, Some(0x50101df3a));
+        assert_eq!(tx.effective_gas_price, Some(U256::from(0x50101df3au64)));
         let value = serde_json::to_value(&tx).unwrap();
         assert_eq!(value, serde_json::from_str::<serde_json::Value>(eip1559).unwrap());
     }
@@ -735,3 +857,9 @@ mod tests {
         assert!(tx.inner.is_eip7702());
     }
 }
+
+#[cfg(feature = "serde")]
+mod frame_serde;
+
+mod frame;
+pub use frame::FrameRequest;
