@@ -1162,9 +1162,8 @@ pub struct TxEip8141Ref<'a> {
 impl TxEip8141Ref<'_> {
     /// Validates the structural constraints that can be checked without executing a frame.
     ///
-    /// Cryptographic signature validity is checked by the selected frame validation scheme. This
-    /// method only rejects malformed transactions that must not reach signing, pooling, or
-    /// execution.
+    /// Cryptographic proof validity is checked by the selected verifier. This method only rejects
+    /// malformed transactions that must not reach signing, pooling, or execution.
     pub fn validate(&self) -> Result<(), TxEip8141ValidationError> {
         if self.nonce_keys.is_some_and(|keys| !keys.is_empty()) {
             return Err(TxEip8141ValidationError::NonceKeys("nonce keys must be empty"));
@@ -1919,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn keyed_proof_signing_payload_matches_independent_rlp_vector() {
+    fn proof_signing_payload_matches_independent_rlp_vector() {
         let sender = Address::repeat_byte(0x11);
         let mut data = sender.into_word().to_vec();
         data.extend_from_slice(&[0; 32]);
