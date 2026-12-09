@@ -231,12 +231,6 @@ mod tests {
 
     #[test]
     fn forwards_the_parsed_simulation_fields() {
-        let input = r#"{"$serde_json::private::RawValue":"metadata","blockStateCalls":[{"calls":[]}],"validation":true}"#;
-        assert_eq!(
-            serde_json::from_str::<RawSimulatePayload>(input).unwrap_err().to_string(),
-            "unsupported nesting of RawValue at line 1 column 2"
-        );
-
         let input = r#"{"metadata":"ignored","blockStateCalls":[{"calls":[]}],"validation":true}"#;
         let wrapped: RawSimulatePayload = serde_json::from_str(input).unwrap();
         assert_eq!(serde_json::to_string(&wrapped).unwrap(), input);
@@ -248,6 +242,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(forwarded, serde_json::to_value(expected).unwrap());
+    }
+
+    #[test]
+    fn rejects_raw_value_marker() {
+        // `serde_json::Value` reads an object keyed by this marker as an embedded raw value, so
+        // the raw text could serialize to blocks and calls that `parse` never counted.
+        for input in [
+            r#"{"$serde_json::private::RawValue":"metadata","blockStateCalls":[]}"#,
+            r#"{"blockStateCalls":[{"calls":[{"$serde_json::private::RawValue":"{}"}]}]}"#,
+        ] {
+            let err = serde_json::from_str::<RawSimulatePayload>(input).unwrap_err();
+            assert!(err.to_string().starts_with("unsupported nesting of RawValue"), "{err}");
+        }
     }
 
     #[test]

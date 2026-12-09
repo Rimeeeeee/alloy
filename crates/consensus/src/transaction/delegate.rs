@@ -409,6 +409,7 @@ mod tests {
             blob_versioned_hashes: mock.blob_versioned_hashes,
             ..Default::default()
         };
+        // Exercise the full-width fee override rather than the trait's default calculation.
         frame.fees.max_fee = U256::MAX;
         frame.fees.max_priority_fee_per_gas = U256::MAX;
         let with_sidecar = TxEip8141WithSidecar::new(frame.clone(), ());
