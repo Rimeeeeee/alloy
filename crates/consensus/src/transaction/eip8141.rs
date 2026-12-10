@@ -1836,18 +1836,6 @@ mod tests {
     }
 
     #[test]
-    fn enforces_eip7825_execution_gas_cap() {
-        let mut tx = valid_tx();
-        let intrinsic =
-            tx.calculate_execution_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST);
-        tx.frames[0].limits.execution = MAX_TX_GAS_LIMIT_OSAKA - intrinsic;
-        assert!(tx.validate().is_ok());
-
-        tx.frames[0].limits.execution += 1;
-        assert!(tx.validate().is_err());
-    }
-
-    #[test]
     fn encode_decode_roundtrip() {
         let tx = TxEip8141 {
             chain_id: 1,

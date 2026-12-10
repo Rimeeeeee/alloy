@@ -81,20 +81,6 @@ pub enum ReceiptEnvelope<T = Log> {
 impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for ReceiptEnvelope<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct FrameReceipt<T> {
-            #[serde(with = "alloy_serde::quantity")]
-            status: u8,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            execution_gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            state_gas_used: u64,
-            logs: Vec<T>,
-        }
-
-        #[derive(serde::Deserialize)]
         #[serde(field_identifier, rename_all = "camelCase")]
         enum Field {
             Type,
@@ -127,7 +113,7 @@ impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for Receip
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut ty = None;
                 let mut payer: Option<Option<alloy_primitives::Address>> = None;
-                let mut frame_receipts: Option<Option<Vec<FrameReceipt<T>>>> = None;
+                let mut frame_receipts: Option<Option<Vec<crate::RpcFrameReceipt<T>>>> = None;
                 let mut status = Eip658Fields::default();
                 let mut cumulative_gas_used = None;
                 let mut logs = None;
@@ -169,30 +155,9 @@ impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for Receip
                         .ok_or_else(|| serde::de::Error::missing_field("frameReceipts"))?;
                     let frame_receipts = frame_receipts
                         .into_iter()
-                        .map(|receipt| {
-                            let status =
-                                FrameStatus::try_from_u8(receipt.status).ok_or_else(|| {
-                                    serde::de::Error::custom(
-                                        "invalid EIP-8141 frame receipt status",
-                                    )
-                                })?;
-                            if receipt.gas_used
-                                != receipt.execution_gas_used.saturating_add(receipt.state_gas_used)
-                            {
-                                return Err(serde::de::Error::custom(
-                                    "inconsistent frame gas used",
-                                ));
-                            }
-                            Ok(alloy_eips::eip8141::FrameReceipt {
-                                status,
-                                gas_used: alloy_eips::eip8141::FrameGasUsed {
-                                    execution: receipt.execution_gas_used,
-                                    state: receipt.state_gas_used,
-                                },
-                                logs: receipt.logs,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, A::Error>>()?;
+                        .map(TryInto::try_into)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(serde::de::Error::custom)?;
                     let payload =
                         FrameReceiptPayload { cumulative_gas_used, payer, frame_receipts };
                     return Ok(ReceiptEnvelope::Eip8141(payload.into()));

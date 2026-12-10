@@ -169,6 +169,21 @@ fn frame_receipts_roundtrip_through_any_network() {
     let json = serde_json::to_value(&receipt).unwrap();
     let decoded: AnyReceiptEnvelope = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(decoded.encoded_2718(), encoded);
+    let mut boundary = json.clone();
+    let frame = &mut boundary["frameReceipts"][0];
+    frame["gasUsed"] = "0xffffffffffffffff".into();
+    frame["executionGasUsed"] = "0xfffffffffffffffe".into();
+    for (state, valid) in [("0x1", true), ("0x2", false)] {
+        boundary["frameReceipts"][0]["stateGasUsed"] = state.into();
+        assert_eq!(
+            serde_json::from_value::<alloy_consensus::FrameReceiptEnvelope>(boundary.clone())
+                .is_ok(),
+            valid
+        );
+        assert_eq!(serde_json::from_value::<ReceiptEnvelope>(boundary.clone()).is_ok(), valid);
+        assert_eq!(serde_json::from_value::<AnyReceiptEnvelope>(boundary.clone()).is_ok(), valid);
+    }
+
     let mut invalid = json;
     invalid.as_object_mut().unwrap().remove("payer");
     assert!(serde_json::from_value::<AnyReceiptEnvelope>(invalid).is_err());
