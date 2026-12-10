@@ -453,7 +453,6 @@ mod test {
     fn frame_receipt_preserves_full_width_effective_gas_price() {
         let priority_fee = U256::from(1) << 200;
         let transaction = TxEip8141 {
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

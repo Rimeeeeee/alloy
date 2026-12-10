@@ -1692,23 +1692,23 @@ mod tests {
             if payload_length > payload.len() {
                 encoded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
             }
+            // The string bounds the envelope: a short one ends it early, a long one leaves bytes.
+            let expected = if payload_length < payload.len() {
+                alloy_rlp::Error::InputTooShort
+            } else {
+                alloy_rlp::Error::UnexpectedLength
+            };
 
             assert!(matches!(
                 TxEnvelope::network_decode(&mut encoded.as_slice()),
-                Err(Eip2718Error::RlpError(alloy_rlp::Error::UnexpectedLength))
+                Err(Eip2718Error::RlpError(error)) if error == expected
             ));
-            assert_eq!(
-                PooledTransaction::decode(&mut encoded.as_slice()).unwrap_err(),
-                alloy_rlp::Error::UnexpectedLength
-            );
+            assert_eq!(PooledTransaction::decode(&mut encoded.as_slice()).unwrap_err(), expected);
 
             let mut list = Vec::new();
             alloy_rlp::Header { list: true, payload_length: encoded.len() }.encode(&mut list);
             list.extend_from_slice(&encoded);
-            assert_eq!(
-                Vec::<TxEnvelope>::decode(&mut list.as_slice()).unwrap_err(),
-                alloy_rlp::Error::UnexpectedLength
-            );
+            assert_eq!(Vec::<TxEnvelope>::decode(&mut list.as_slice()).unwrap_err(), expected);
         }
     }
 
@@ -2231,7 +2231,11 @@ mod fuzz_tests {
                 assert!(buf.is_empty(), "seed {seed}");
                 assert_eq!(alloy_rlp::encode(&decoded), network, "seed {seed}");
 
-                // Both wrapped and unwrapped inputs must leave the next transaction untouched.
+                // Both wrapped and unwrapped inputs must leave the next transaction untouched,
+                // except an unwrapped SSZ body, which spans the rest of its input.
+                if tx.is_eip8141() && encoded.len() < network.len() {
+                    continue;
+                }
                 encoded.extend_from_slice(&network);
                 let mut buf = encoded.as_slice();
                 assert_eq!(
@@ -2248,7 +2252,8 @@ mod fuzz_tests {
     fn fuzz_network_decode_rejects_mismatched_wrapper_lengths() {
         for seed in 0..256 {
             let tx = arbitrary_envelope(seed);
-            if tx.is_legacy() {
+            // An SSZ body has no inner length to mismatch: the string alone delimits it.
+            if tx.is_legacy() || tx.is_eip8141() {
                 continue;
             }
 
@@ -2264,10 +2269,15 @@ mod fuzz_tests {
                 if payload_length > payload.len() {
                     encoded.resize(encoded.len() + payload_length - payload.len(), 0x80);
                 }
+                let expected = if payload_length < payload.len() {
+                    alloy_rlp::Error::InputTooShort
+                } else {
+                    alloy_rlp::Error::UnexpectedLength
+                };
 
                 assert_eq!(
                     EthereumTxEnvelope::<TxEip4844>::decode(&mut encoded.as_slice()).unwrap_err(),
-                    alloy_rlp::Error::UnexpectedLength,
+                    expected,
                     "seed {seed}, declared {payload_length}, actual {}",
                     payload.len()
                 );
@@ -2277,7 +2287,7 @@ mod fuzz_tests {
                 list.extend_from_slice(&encoded);
                 assert_eq!(
                     Vec::<EthereumTxEnvelope<TxEip4844>>::decode(&mut list.as_slice()).unwrap_err(),
-                    alloy_rlp::Error::UnexpectedLength,
+                    expected,
                     "seed {seed}, declared {payload_length}, actual {}",
                     payload.len()
                 );

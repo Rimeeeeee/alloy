@@ -19,7 +19,7 @@ fn frame_tx() -> TxEip8141 {
     TxEip8141 {
         chain_id: 1,
         nonce: 7,
-        nonce_keys: None,
+        nonce_keys: Vec::new(),
         sender: Address::repeat_byte(1),
         frames: vec![Frame::default()],
         fees: TransactionFees { max_fee: U256::from(100), max_priority_fee_per_gas: U256::from(1) },
@@ -139,11 +139,12 @@ fn generic_conversion_preserves_frames_through_envelopes() {
         0,
         Frame {
             mode: FrameMode::Proof,
-            target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
-            data: [vec![1; 32], vec![0; 32], vec![3; 65]].concat().into(),
+            target: alloy_eips::eip8141::SECP256K1_VERIFIER,
+            data: [&[1; 32][..], &[0; 32], &65u32.to_be_bytes()].concat().into(),
             ..Default::default()
         },
     );
+    tx.proofs = vec![vec![3; 65].into()];
     let envelope = AnyTxEnvelope::Ethereum(TxEnvelope::Eip8141(tx.clone().seal_slow()));
     let request = TransactionRequest::from_transaction(envelope.clone());
     assert!(request.from.is_none());

@@ -1,8 +1,8 @@
 use crate::{Eip658Value, TxReceipt};
 use alloc::vec::Vec;
-use alloy_eips::eip8141::FrameReceiptPayload;
+use alloy_eips::eip8141::{constants::FRAME_TX_TYPE, ssz::Ssz, FrameReceiptPayload};
 use alloy_primitives::{logs_bloom, Bloom, Log};
-use alloy_rlp::{BufMut, Decodable, Encodable};
+use alloy_rlp::BufMut;
 use core::fmt;
 
 #[cfg(feature = "serde")]
@@ -12,7 +12,7 @@ use alloy_primitives::Address;
 
 /// An [EIP-8141] receipt payload together with the transaction logs flattened across frames.
 ///
-/// The payload is the consensus representation and the only part that is RLP encoded. The
+/// The payload is the consensus representation and the only part that is SSZ encoded. The
 /// flattened logs are derived from it and cached so that [`TxReceipt::logs`] can return a slice
 /// without allocating on every access. Both are private so that they cannot diverge.
 ///
@@ -121,19 +121,23 @@ where
     }
 }
 
-impl<T: Encodable> Encodable for FrameReceiptEnvelope<T> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.payload.encode(out);
-    }
-
-    fn length(&self) -> usize {
-        self.payload.length()
+impl<T: Ssz> FrameReceiptEnvelope<T> {
+    /// Encodes the value committed to in the receipts trie: the type and the hash tree root.
+    ///
+    /// Spec: <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L376>.
+    pub fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        out.put_u8(FRAME_TX_TYPE);
+        out.put_slice(self.payload.tree_root().as_slice());
     }
 }
 
-impl<T: Decodable + Clone> Decodable for FrameReceiptEnvelope<T> {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        FrameReceiptPayload::<T>::decode(buf).map(Into::into)
+impl<T: Ssz + Clone> FrameReceiptEnvelope<T> {
+    // Decodes the SSZ receipt spanning the rest of `buf`, the body of a 2718 envelope.
+    pub(super) fn decode_2718_body(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let payload =
+            FrameReceiptPayload::ssz_decode(buf).map_err(crate::transaction::ssz_error)?;
+        *buf = &[];
+        Ok(payload.into())
     }
 }
 
@@ -283,7 +287,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip8141::{FrameGasUsed, FrameReceipt, FrameStatus};
+    use crate::ReceiptEnvelope;
+    use alloy_eips::{
+        eip8141::{FrameGasUsed, FrameReceipt, FrameStatus},
+        Decodable2718, Encodable2718,
+    };
     use alloy_primitives::{Address, LogData};
 
     fn log(byte: u8) -> Log {
@@ -310,17 +318,22 @@ mod tests {
     }
 
     #[test]
-    fn rlp_roundtrip_encodes_only_the_payload() {
+    fn encodes_the_ssz_payload_and_commits_to_its_root() {
         let payload = payload();
-        let envelope = FrameReceiptEnvelope::new(payload.clone());
-        assert_eq!(envelope.logs(), [log(1), log(2), log(3)]);
+        let frame = FrameReceiptEnvelope::new(payload.clone());
+        assert_eq!(frame.logs(), [log(1), log(2), log(3)]);
 
-        let encoded = alloy_rlp::encode(&envelope);
-        assert_eq!(encoded, alloy_rlp::encode(&payload));
-        assert_eq!(encoded.len(), envelope.length());
+        let envelope = ReceiptEnvelope::Eip8141(frame);
+        let encoded = envelope.encoded_2718();
+        let mut expected = vec![FRAME_TX_TYPE];
+        payload.ssz_encode(&mut expected);
+        assert_eq!(encoded, expected);
+        assert_eq!(encoded.len(), envelope.encode_2718_len());
+        assert_eq!(ReceiptEnvelope::decode_2718_exact(&encoded).unwrap(), envelope);
 
-        let decoded = FrameReceiptEnvelope::<Log>::decode(&mut encoded.as_slice()).unwrap();
-        assert_eq!(decoded, envelope);
+        let mut trie_value = Vec::new();
+        envelope.encode_trie_value(&mut trie_value);
+        assert_eq!(trie_value, [&[FRAME_TX_TYPE][..], payload.tree_root().as_slice()].concat());
     }
 
     #[test]
@@ -358,7 +371,7 @@ mod tests {
     fn cumulative_gas_updates_encoding_without_rebuilding_logs() {
         let mut envelope = FrameReceiptEnvelope::new(payload());
         let logs = envelope.logs().as_ptr();
-        let original = alloy_rlp::encode(&envelope);
+        let original = envelope.payload().tree_root();
 
         envelope.set_cumulative_gas_used(65_536);
 
@@ -366,10 +379,7 @@ mod tests {
         assert_eq!(envelope.logs().as_ptr(), logs);
         assert_eq!(envelope.logs(), [log(1), log(2), log(3)]);
         assert_eq!(envelope.payload().frame_receipts, payload().frame_receipts);
-        let encoded = alloy_rlp::encode(&envelope);
-        assert_ne!(encoded, original);
-        assert_eq!(encoded, alloy_rlp::encode(envelope.payload()));
-        assert_eq!(FrameReceiptEnvelope::<Log>::decode(&mut encoded.as_slice()).unwrap(), envelope);
+        assert_ne!(envelope.payload().tree_root(), original);
     }
 
     #[cfg(feature = "serde")]

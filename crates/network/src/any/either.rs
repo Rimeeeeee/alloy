@@ -352,6 +352,13 @@ impl Encodable2718 for AnyTxEnvelope {
             Self::Unknown(inner) => inner.hash,
         }
     }
+
+    fn encode_trie_value(&self, out: &mut dyn alloy_primitives::bytes::BufMut) {
+        match self {
+            Self::Ethereum(tx) => tx.encode_trie_value(out),
+            Self::Unknown(inner) => panic_unknown_transaction_encoding(inner.ty()),
+        }
+    }
 }
 
 impl Decodable2718 for AnyTxEnvelope {

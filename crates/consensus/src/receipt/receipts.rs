@@ -395,6 +395,10 @@ where
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.receipt.eip2718_encode_with_bloom(&self.logs_bloom, out);
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.receipt.encode_trie_value_with_bloom(&self.logs_bloom, out);
+    }
 }
 
 impl<R> Decodable2718 for ReceiptWithBloom<R>

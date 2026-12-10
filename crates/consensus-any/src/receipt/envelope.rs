@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom, TxReceipt, TxType};
 use alloy_eips::{
     eip2718::{Decodable2718, Eip2718Result, Encodable2718},
+    eip8141::ssz::Ssz,
     Typed2718,
 };
 use alloy_primitives::{bytes::BufMut, Bloom, Log};
@@ -180,7 +181,7 @@ impl Typed2718 for AnyReceiptEnvelope {
     }
 }
 
-impl<T: Encodable> AnyReceiptEnvelope<T> {
+impl<T: Encodable + Ssz> AnyReceiptEnvelope<T> {
     /// Returns the RLP payload length of the network encoding.
     pub fn rlp_payload_length(&self) -> usize {
         match self {
@@ -206,6 +207,13 @@ impl Encodable2718 for AnyReceiptEnvelope {
                 }
                 inner.encode(out);
             }
+        }
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Ethereum(receipt) => receipt.encode_trie_value(out),
+            Self::Other { .. } => self.encode_2718(out),
         }
     }
 }

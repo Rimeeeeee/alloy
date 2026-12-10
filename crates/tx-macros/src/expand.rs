@@ -579,6 +579,12 @@ impl Expander {
                         #(#trie_hash_arms)*
                     }
                 }
+
+                fn encode_trie_value(&self, out: &mut dyn #alloy_rlp::BufMut) {
+                    match self {
+                        #(Self::#variant_names(tx) => tx.encode_trie_value(out),)*
+                    }
+                }
             }
 
             impl #impl_generics #alloy_rlp::Encodable for #input_type_name #ty_generics

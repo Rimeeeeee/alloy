@@ -9,7 +9,7 @@ use alloy_eips::{
         Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718, EIP1559_TX_TYPE_ID,
         EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID, LEGACY_TX_TYPE_ID,
     },
-    eip8141::{constants::FRAME_TX_TYPE, FrameReceiptPayload, FrameStatus},
+    eip8141::{constants::FRAME_TX_TYPE, ssz::Ssz, FrameReceiptPayload, FrameStatus},
     Typed2718,
 };
 use alloy_primitives::{logs_bloom, Bloom, Log};
@@ -433,7 +433,7 @@ where
     }
 }
 
-impl<T: Encodable> ReceiptEnvelope<T> {
+impl<T: Encodable + Ssz> ReceiptEnvelope<T> {
     /// Get the length of the inner receipt in the 2718 encoding.
     pub fn inner_length(&self) -> usize {
         match self {
@@ -442,7 +442,7 @@ impl<T: Encodable> ReceiptEnvelope<T> {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t) => t.length(),
-            Self::Eip8141(t) => t.payload.length(),
+            Self::Eip8141(t) => t.payload.ssz_len(),
         }
     }
 
@@ -509,7 +509,7 @@ impl Eip2718EncodableReceipt for ReceiptEnvelope {
                 | Self::Eip1559(receipt)
                 | Self::Eip4844(receipt)
                 | Self::Eip7702(receipt) => receipt.receipt.rlp_encoded_length_with_bloom(bloom),
-                Self::Eip8141(receipt) => receipt.payload.length(),
+                Self::Eip8141(receipt) => receipt.payload.ssz_len(),
             }
     }
 
@@ -523,7 +523,14 @@ impl Eip2718EncodableReceipt for ReceiptEnvelope {
             | Self::Eip1559(receipt)
             | Self::Eip4844(receipt)
             | Self::Eip7702(receipt) => receipt.receipt.rlp_encode_with_bloom(bloom, out),
-            Self::Eip8141(receipt) => receipt.payload.encode(out),
+            Self::Eip8141(receipt) => receipt.payload.ssz_encode(out),
+        }
+    }
+
+    fn encode_trie_value_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
+        match self {
+            Self::Eip8141(receipt) => receipt.encode_trie_value(out),
+            _ => self.eip2718_encode_with_bloom(bloom, out),
         }
     }
 }
@@ -604,7 +611,14 @@ impl Encodable2718 for ReceiptEnvelope {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t) => t.encode(out),
-            Self::Eip8141(t) => t.payload.encode(out),
+            Self::Eip8141(t) => t.payload.ssz_encode(out),
+        }
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Eip8141(receipt) => receipt.encode_trie_value(out),
+            _ => self.encode_2718(out),
         }
     }
 }
@@ -616,7 +630,7 @@ impl Decodable2718 for ReceiptEnvelope {
             TxType::Eip1559 => Ok(Self::Eip1559(Decodable::decode(buf)?)),
             TxType::Eip4844 => Ok(Self::Eip4844(Decodable::decode(buf)?)),
             TxType::Eip7702 => Ok(Self::Eip7702(Decodable::decode(buf)?)),
-            TxType::Eip8141 => Ok(Self::Eip8141(Decodable::decode(buf)?)),
+            TxType::Eip8141 => Ok(Self::Eip8141(FrameReceiptEnvelope::decode_2718_body(buf)?)),
             TxType::Legacy => Err(Eip2718Error::UnexpectedType(0)),
         }
     }
