@@ -855,7 +855,7 @@ impl TxEip8141 {
             frames: &self.frames,
             fees: &self.fees,
             blob_versioned_hashes: &self.blob_versioned_hashes,
-            proofs: &self.proofs,
+            proofs: Some(&self.proofs),
         }
     }
 
@@ -1072,8 +1072,8 @@ pub struct TxEip8141Ref<'a> {
     pub fees: &'a TransactionFees,
     /// Blob hashes.
     pub blob_versioned_hashes: &'a [B256],
-    /// Proofs of the leading proof frames.
-    pub proofs: &'a [Bytes],
+    /// Proofs of the leading proof frames, or `None` for an unsigned transaction.
+    pub proofs: Option<&'a [Bytes]>,
 }
 
 impl TxEip8141Ref<'_> {
@@ -1092,7 +1092,9 @@ impl TxEip8141Ref<'_> {
         validate_blobs(self.blob_versioned_hashes)?;
         let proof_frames =
             validate_proof_prefix(self.frames).map_err(TxEip8141ValidationError::Proof)?;
-        validate_proofs(&self.frames[..proof_frames], self.proofs)?;
+        if let Some(proofs) = self.proofs {
+            validate_proofs(&self.frames[..proof_frames], proofs)?;
+        }
         validate_frames(self.frames, self.sender)?;
         validate_execution_gas(
             self.calculate_execution_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST)
@@ -1135,10 +1137,11 @@ impl TxEip8141Ref<'_> {
     /// A proof frame's claim is charged as calldata and its proof as four tokens per byte, a price
     /// that depends only on the proof length the signature hash commits to, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L591-L597>.
     pub fn frame_calldata_tokens(&self) -> u64 {
-        self.frames.iter().enumerate().fold(0u64, |acc, (index, frame)| {
+        self.frames.iter().fold(0u64, |acc, frame| {
             let tokens = if frame.mode == FrameMode::Proof {
                 let claim = &frame.data[..frame.data.len().min(PROOF_CLAIM_LENGTH)];
-                tokens_in_calldata(claim).saturating_add(self.proof_len(index).saturating_mul(4))
+                tokens_in_calldata(claim)
+                    .saturating_add(committed_proof_len(frame).saturating_mul(4))
             } else {
                 tokens_in_calldata(&frame.data)
             };
@@ -1148,20 +1151,15 @@ impl TxEip8141Ref<'_> {
 
     /// Returns the byte length of the frame transaction's charged byte fields.
     pub fn frame_calldata_len(&self) -> u64 {
-        self.frames.iter().enumerate().fold(0u64, |acc, (index, frame)| {
+        self.frames.iter().fold(0u64, |acc, frame| {
             let len = if frame.mode == FrameMode::Proof {
                 let claim_len = frame.data.len().min(PROOF_CLAIM_LENGTH) as u64;
-                claim_len.saturating_add(self.proof_len(index))
+                claim_len.saturating_add(committed_proof_len(frame))
             } else {
                 frame.data.len() as u64
             };
             acc.saturating_add(len)
         })
-    }
-
-    // Returns the length of the proof at `index`, or zero if it is missing.
-    fn proof_len(&self, index: usize) -> u64 {
-        self.proofs.get(index).map_or(0, |proof| proof.len() as u64)
     }
 
     /// Calculates the execution gas portion with the provided calldata token gas cost.
@@ -1191,9 +1189,8 @@ impl TxEip8141Ref<'_> {
     /// Prices every encoded frame byte, counting a proof frame's proof beside it, see
     /// <https://github.com/ethereum/EIPs/blob/4ac9c0fd0/EIPS/eip-8141.md#L557-L559>.
     pub fn calculate_calldata_floor(&self) -> u64 {
-        let content_bytes = self.frames.iter().enumerate().fold(0u64, |bytes, (index, frame)| {
-            let proof_len = if frame.mode == FrameMode::Proof { self.proof_len(index) } else { 0 };
-            bytes.saturating_add(frame.ssz_len() as u64).saturating_add(proof_len)
+        let content_bytes = self.frames.iter().fold(0u64, |bytes, frame| {
+            bytes.saturating_add(frame.ssz_len() as u64).saturating_add(committed_proof_len(frame))
         });
         FRAME_TX_INTRINSIC_COST
             .saturating_add(content_bytes.saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE))
@@ -1464,6 +1461,11 @@ fn validate_blobs(hashes: &[B256]) -> Result<(), TxEip8141ValidationError> {
         }
     }
     Ok(())
+}
+
+// Returns the proof length a proof frame commits to, or zero for a malformed claim.
+fn committed_proof_len(frame: &Frame) -> u64 {
+    frame.proof().map_or(0, |claim| u64::from(claim.proof_len))
 }
 
 // Checks that each proof frame has a proof of the length it commits to, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L201> and

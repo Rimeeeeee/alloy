@@ -256,8 +256,12 @@ mod tests {
         assert_eq!(decoded.frame_proofs, Some(tx.proofs.clone()));
         assert_eq!(decoded.build_8141().unwrap(), tx);
 
-        let missing = TransactionRequest { frame_proofs: None, ..request };
-        assert!(!missing.has_frame_proofs());
+        // Without proofs the request builds the unsigned transaction.
+        let unsigned = TransactionRequest { frame_proofs: None, ..request.clone() };
+        assert!(!unsigned.has_frame_proofs());
+        assert_eq!(unsigned.build_8141().unwrap(), TxEip8141 { proofs: Vec::new(), ..tx });
+
+        let missing = TransactionRequest { frame_proofs: Some(Vec::new()), ..request };
         assert_eq!(
             missing.build_8141().unwrap_err().to_string(),
             "frame proof count does not match the proof frames"

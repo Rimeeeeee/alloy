@@ -773,7 +773,7 @@ impl TransactionRequest {
             frames: &frames,
             fees: &fees,
             blob_versioned_hashes: &hashes,
-            proofs: self.frame_proofs.as_deref().unwrap_or_default(),
+            proofs: self.frame_proofs.as_deref(),
         };
         transaction.validate().map_err(frame_validation_error)?;
         Ok(FrameFields {
@@ -1929,7 +1929,7 @@ pub(super) mod serde_bincode_compat {
                 },
                 ..Default::default()
             };
-            let data = Data { transaction: tx.clone().into() };
+            let data = Data { transaction: tx.into() };
             let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
             let (decoded, _) =
                 bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
