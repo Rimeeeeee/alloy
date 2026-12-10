@@ -11,6 +11,7 @@ use alloy_eips::{
     Decodable2718, Encodable2718,
 };
 use alloy_network::{AnyReceiptEnvelope, AnyTxEnvelope, Ethereum, NetworkTransactionBuilder};
+use alloy_network_primitives::{BlockTransactions, TransactionResponse};
 use alloy_primitives::{Address, Bloom, Sealable, Signature, B256, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 
@@ -74,8 +75,15 @@ fn typed_frame_and_older_encodings_have_exact_lengths() {
         encoded.clear();
         Encodable2718::network_encode(&signed, &mut encoded);
         let mut input = encoded.as_slice();
-        TxEnvelope::network_decode(&mut input).unwrap();
+        let envelope = TxEnvelope::network_decode(&mut input).unwrap();
         assert!(input.is_empty());
+        let hash = *envelope.tx_hash();
+        let rpc = alloy_rpc_types_eth::Transaction::from_transaction(
+            Recovered::new_unchecked(envelope, Address::ZERO),
+            Default::default(),
+        );
+        assert_eq!(rpc.tx_hash(), hash);
+        assert_eq!(BlockTransactions::Full(vec![rpc]).hashes().collect::<Vec<_>>(), vec![hash]);
     }
 }
 
@@ -136,10 +144,17 @@ fn generic_conversion_preserves_frames_through_envelopes() {
             ..Default::default()
         },
     );
-    let envelope = TxEnvelope::Eip8141(tx.clone().seal_slow());
-    let request = TransactionRequest::from_transaction(AnyTxEnvelope::Ethereum(envelope));
+    let envelope = AnyTxEnvelope::Ethereum(TxEnvelope::Eip8141(tx.clone().seal_slow()));
+    let request = TransactionRequest::from_transaction(envelope.clone());
     assert!(request.from.is_none());
     assert_eq!(request.from(tx.sender).build_8141().unwrap(), tx);
+    let hash = tx.tx_hash();
+    let rpc = alloy_rpc_types_eth::Transaction::from_transaction(
+        Recovered::new_unchecked(envelope, tx.sender),
+        Default::default(),
+    );
+    assert_eq!(rpc.tx_hash(), hash);
+    assert_eq!(BlockTransactions::Full(vec![rpc]).hashes().collect::<Vec<_>>(), vec![hash]);
 }
 
 #[test]

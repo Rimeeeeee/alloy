@@ -953,9 +953,14 @@ impl TxEip8141 {
 
     /// Decodes the fields of the transaction from RLP bytes.
     ///
-    /// This structural decoder does not validate aggregate frame gas limits. Network decoding
-    /// through [`Decodable`] additionally validates those limits before returning a transaction.
+    /// This structural decoder does not enforce the frame count or aggregate frame gas limits.
+    /// Network decoding through [`Decodable`] additionally bounds the frame count while decoding
+    /// and validates gas limits before returning a transaction.
     pub fn rlp_decode_fields(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::rlp_decode_fields_inner(buf, false)
+    }
+
+    fn rlp_decode_fields_inner(buf: &mut &[u8], bounded_frames: bool) -> alloy_rlp::Result<Self> {
         let chain_id = Decodable::decode(buf)?;
         let keys = Header::decode_bytes(buf, true)?;
         if !keys.is_empty() {
@@ -963,12 +968,26 @@ impl TxEip8141 {
         }
         let nonce_keys = None;
         let nonce = u64::decode(buf)?;
+        let sender = Decodable::decode(buf)?;
+        let frames = if bounded_frames {
+            let mut frame_bytes = Header::decode_bytes(buf, true)?;
+            let mut frames = Vec::new();
+            while !frame_bytes.is_empty() {
+                if frames.len() == MAX_FRAMES {
+                    return Err(alloy_rlp::Error::Custom("too many EIP-8141 frames"));
+                }
+                frames.push(Decodable::decode(&mut frame_bytes)?);
+            }
+            frames
+        } else {
+            Decodable::decode(buf)?
+        };
         let tx = Self {
             chain_id,
             nonce_keys,
             nonce,
-            sender: Decodable::decode(buf)?,
-            frames: Decodable::decode(buf)?,
+            sender,
+            frames,
             fees: Decodable::decode(buf)?,
             blob_versioned_hashes: Decodable::decode(buf)?,
         };
@@ -1440,7 +1459,7 @@ impl Encodable for TxEip8141 {
 impl Decodable for TxEip8141 {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut fields = Header::decode_bytes(buf, true)?;
-        let this = Self::rlp_decode_fields(&mut fields)?;
+        let this = Self::rlp_decode_fields_inner(&mut fields, true)?;
         if !fields.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
@@ -2514,6 +2533,27 @@ mod upstream_tests {
                 Err(TxEip8141ValidationError::FrameCount(count))
             };
             assert_eq!(validate_frame_count(count), expected);
+            let tx = TxEip8141 { frames: vec![Frame::default(); count], ..valid_tx() };
+            let encoded = alloy_rlp::encode(&tx);
+            let decoded = TxEip8141::decode(&mut encoded.as_slice());
+            if count <= MAX_FRAMES {
+                assert_eq!(decoded.unwrap(), tx);
+            } else {
+                assert_eq!(decoded, Err(alloy_rlp::Error::Custom("too many EIP-8141 frames")));
+                let mut fields = Vec::new();
+                tx.rlp_encode_fields(&mut fields);
+                assert_eq!(TxEip8141::rlp_decode_fields(&mut fields.as_slice()).unwrap(), tx);
+                let mut malformed = encoded;
+                let last_frame = malformed.len()
+                    - tx.fees.length()
+                    - tx.blob_versioned_hashes.length()
+                    - tx.frames.last().unwrap().length();
+                malformed[last_frame] = 0xff;
+                assert_eq!(
+                    TxEip8141::decode(&mut malformed.as_slice()),
+                    Err(alloy_rlp::Error::Custom("too many EIP-8141 frames"))
+                );
+            }
         }
     }
 

@@ -497,7 +497,7 @@ impl<T: TransactionTrait> TransactionTrait for Transaction<T> {
 
 impl<T: TransactionTrait + Encodable2718> TransactionResponse for Transaction<T> {
     fn tx_hash(&self) -> B256 {
-        self.inner.trie_hash()
+        self.inner.frame_transaction().map_or_else(|| self.inner.trie_hash(), |tx| tx.tx_hash())
     }
 
     fn block_hash(&self) -> Option<BlockHash> {
