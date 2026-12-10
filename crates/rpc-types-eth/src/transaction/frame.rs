@@ -99,8 +99,8 @@ const fn is_sender(target: &FrameAddress) -> bool {
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER, P256_SIGNATURE_LENGTH, P256_VERIFIER,
-        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+        LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
+        P256_SIGNATURE_LENGTH, P256_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
     };
     use alloy_primitives::Address;
 
@@ -130,7 +130,7 @@ mod tests {
         for (target, length) in [
             (SECP256K1_VERIFIER, SECP256K1_SIGNATURE_LENGTH),
             (P256_VERIFIER, P256_SIGNATURE_LENGTH),
-            (LEANSPHINCS_VERIFIER, LEANSPHINCS_SIGNATURE_LENGTH),
+            (LEANSPHINCS_VERIFIER, LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH),
             (Address::repeat_byte(7), 0),
         ] {
             for supplied in [false, true] {
