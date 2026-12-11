@@ -269,9 +269,8 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip7928"
-version = "0.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a12e1dc70236cfb8e79b96dd8544aed47c39e2f45dc6b51c3703e969e052faa"
+version = "0.4.13"
+source = "git+https://github.com/Rimeeeeee/eips?rev=2e741f0c8a9e78473ae01a1202a81015f1ccd118#2e741f0c8a9e78473ae01a1202a81015f1ccd118"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -285,8 +284,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip8141"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a572d235bdc2034d1d25d12116f6ce12210cbff7e9ab987763f0f3d2bfcbf82"
+source = "git+https://github.com/Rimeeeeee/eips?rev=2e741f0c8a9e78473ae01a1202a81015f1ccd118#2e741f0c8a9e78473ae01a1202a81015f1ccd118"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -527,7 +525,7 @@ dependencies = [
  "futures-utils-wasm",
  "http",
  "http-body-util",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "lru",
  "parking_lot",
  "pin-project",
@@ -747,7 +745,7 @@ dependencies = [
  "assert_matches",
  "bincode",
  "criterion",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "rand 0.8.8",
  "rmp-serde",
  "serde",
@@ -1105,7 +1103,7 @@ dependencies = [
  "hyper",
  "hyper-tls",
  "hyper-util",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "jsonwebtoken 10.4.0",
  "opentelemetry",
  "opentelemetry-http",
@@ -3395,7 +3393,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5822,7 +5820,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6308,7 +6306,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6367,7 +6365,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7175,7 +7173,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8156,7 +8154,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

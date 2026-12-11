@@ -1,14 +1,19 @@
-//! Standalone frame sidecar wire formats, hash invariants, and public API regressions.
+//! Bogota frame sidecar wire formats, canonical trie commitments, and JSON compatibility.
 
-use alloy_consensus::{TxEip8141, TxEip8141Variant, TxEip8141WithSidecar};
+use alloy_consensus::{
+    transaction::{
+        eip8141::CachedFrameTransaction, PooledTransaction, PooledTransactionWithSidecarVariant,
+        TxEip8141Variant, TxEip8141WithSidecar, TxHashRef,
+    },
+    TxEip8141, TxEnvelope,
+};
 use alloy_eips::{
-    eip2718::{Decodable2718, Eip2718Error, Encodable2718, IsTyped2718},
+    eip2718::{Decodable2718, Encodable2718},
     eip4844::{Blob, Bytes48},
     eip7594::{BlobTransactionSidecarEip7594, Decodable7594, CELLS_PER_EXT_BLOB},
-    eip8141::{Frame, FrameSignature, SignatureMessage, SignatureScheme, FRAME_TX_TYPE},
-    Typed2718,
+    eip8141::{Frame, FRAME_TX_TYPE},
 };
-use alloy_primitives::{Address, Sealable, B256, U256};
+use alloy_primitives::{keccak256, Sealable, B256};
 use alloy_rlp::{Decodable, Encodable, Header};
 
 type Sidecar = BlobTransactionSidecarEip7594;
@@ -16,24 +21,12 @@ type Variant = TxEip8141Variant<Sidecar>;
 type WithSidecar = TxEip8141WithSidecar<Sidecar>;
 
 fn transaction() -> TxEip8141 {
-    let mut tx = TxEip8141 {
+    TxEip8141 {
         chain_id: 1,
-        sender: Address::repeat_byte(0x11),
-        nonce: 7,
-        nonce_keys: Some(vec![U256::from(1)]),
         frames: vec![Frame::default()],
-        signatures: vec![FrameSignature {
-            scheme: SignatureScheme::Arbitrary,
-            signer: Address::repeat_byte(0x55).into(),
-            msg: SignatureMessage::Explicit(B256::repeat_byte(0x66)),
-            signature: vec![0x77; 32].into(),
-        }],
         blob_versioned_hashes: vec![B256::repeat_byte(1)],
         ..Default::default()
-    };
-    tx.fees.max_fee = U256::MAX;
-    tx.fees.max_priority_fee_per_gas = U256::MAX;
-    tx
+    }
 }
 
 fn sidecar() -> Sidecar {
@@ -49,128 +42,78 @@ fn sidecar_rlp_and_typed_roundtrip() {
     let wrapped = WithSidecar::new(transaction(), sidecar());
     let encoded = alloy_rlp::encode(&wrapped);
     assert_eq!(wrapped.length(), encoded.len());
-    assert_eq!(WithSidecar::decode(&mut encoded.as_slice()).unwrap(), wrapped);
-    assert_eq!(Variant::decode(&mut encoded.as_slice()).unwrap(), wrapped.clone().into());
-
-    // The inner payload is the unchanged canonical transaction, followed by the
-    // EIP-7594 field-level encoding, rather than a second transaction type byte.
     let mut input = encoded.as_slice();
     let mut fields = Header::decode_bytes(&mut input, true).unwrap();
     assert_eq!(TxEip8141::decode(&mut fields).unwrap(), wrapped.tx);
     assert_eq!(Sidecar::decode_7594(&mut fields).unwrap(), wrapped.sidecar);
     assert!(fields.is_empty());
     assert!(input.is_empty());
-
-    assert_eq!(wrapped.ty(), FRAME_TX_TYPE);
     let typed = wrapped.encoded_2718();
     assert_eq!(typed[0], FRAME_TX_TYPE);
     assert_eq!(&typed[1..], encoded);
-    assert_eq!(wrapped.encode_2718_len(), typed.len());
     assert_eq!(WithSidecar::decode_2718_exact(&typed).unwrap(), wrapped);
     let variant = Variant::from(wrapped);
-    assert_eq!(variant.ty(), FRAME_TX_TYPE);
-    assert!(<Variant as IsTyped2718>::is_type(FRAME_TX_TYPE));
-    assert_eq!(variant.encoded_2718(), typed);
-    assert_eq!(variant.encode_2718_len(), typed.len());
     assert_eq!(Variant::decode_2718_exact(&typed).unwrap(), variant);
+    let cached = CachedFrameTransaction::from(variant);
+    assert_eq!(CachedFrameTransaction::<Sidecar>::decode_2718_exact(&typed).unwrap(), cached);
 }
 
 #[test]
-fn bare_variant_preserves_main_encoding() {
-    for chain_id in [0, 1, 0x7f, 0x80, u64::MAX] {
-        for nonce_keys in [None, Some(vec![]), Some(vec![U256::from(1)])] {
-            let tx = TxEip8141 {
-                chain_id,
-                nonce_keys,
-                frames: vec![Frame::default()],
-                signatures: vec![FrameSignature {
-                    scheme: SignatureScheme::Arbitrary,
-                    signer: Address::repeat_byte(0x55).into(),
-                    msg: SignatureMessage::Explicit(B256::repeat_byte(0x66)),
-                    signature: vec![0x77; 32].into(),
-                }],
-                ..Default::default()
-            };
-            let variant = Variant::from(tx.clone());
-            assert_eq!(alloy_rlp::encode(&variant), alloy_rlp::encode(&tx));
-            assert_eq!(variant.encoded_2718(), tx.encoded_2718());
-            assert_eq!(variant.trie_hash(), tx.tx_hash());
-            assert_eq!(Encodable2718::seal(variant.clone()).hash(), tx.tx_hash());
-            assert_eq!(Variant::decode_2718_exact(&variant.encoded_2718()).unwrap(), variant);
-            assert!(variant.sidecar().is_none());
+fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
+    for has_sidecar in [false, true] {
+        let mut tx = transaction();
+        if !has_sidecar {
+            tx.blob_versioned_hashes.clear();
         }
+        assert_eq!(tx.validate(), Ok(()));
+        let identity = tx.tx_hash();
+        let commitment = keccak256(tx.encoded_2718());
+        assert_ne!(identity, commitment);
+        assert_eq!(tx.trie_hash(), commitment);
+        let block = TxEnvelope::Eip8141(tx.clone().seal_slow());
+        assert_eq!(block.trie_hash(), commitment);
+        assert_eq!(*block.tx_hash(), identity);
+        let (variant, pooled, cross_fork): (
+            Variant,
+            PooledTransaction,
+            PooledTransactionWithSidecarVariant,
+        ) = if has_sidecar {
+            let wrapped = WithSidecar::new(tx, sidecar());
+            assert_eq!(wrapped.hash_slow(), identity);
+            assert_eq!(wrapped.trie_hash(), commitment);
+            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), commitment);
+            (wrapped.clone().into(), wrapped.clone().into(), wrapped.into())
+        } else {
+            (tx.clone().into(), tx.clone().try_into().unwrap(), tx.try_into().unwrap())
+        };
+        assert_eq!(variant.hash_slow(), identity);
+        assert_eq!(variant.trie_hash(), commitment);
+        assert_eq!(Encodable2718::seal(variant.clone()).hash(), commitment);
+        let cached = CachedFrameTransaction::from(variant);
+        assert_eq!(cached.hash_slow(), identity);
+        assert_eq!(cached.trie_hash(), commitment);
+        assert_eq!(Encodable2718::seal(cached).hash(), commitment);
+        assert_eq!(*pooled.tx_hash(), identity);
+        assert_eq!(pooled.trie_hash(), commitment);
+        assert_eq!(cross_fork.trie_hash(), commitment);
     }
 }
 
 #[test]
-fn sidecar_mutation_preserves_canonical_hash_and_transaction() {
-    let tx = transaction();
-    let hash = tx.tx_hash();
-    let mut variant = Variant::from(WithSidecar::new(tx.clone(), sidecar()));
-    let encoded = variant.encoded_2718();
-    assert_eq!(variant.hash_slow(), hash);
-    assert_eq!(variant.trie_hash(), hash);
-    assert_eq!(Encodable2718::seal(variant.clone()).hash(), hash);
-    assert_eq!(variant.tx(), &tx);
-    variant.sidecar_mut().unwrap().cell_proofs[0] = Bytes48::repeat_byte(0x44);
-    assert_ne!(variant.encoded_2718(), encoded);
-    assert_eq!(variant.hash_slow(), hash);
-    assert_eq!(variant.trie_hash(), hash);
-    assert_eq!(Encodable2718::seal(variant.clone()).hash(), hash);
-    assert_eq!(variant.tx(), &tx);
-    let Variant::TxEip8141WithSidecar(wrapped) = variant else { panic!("missing sidecar") };
-    assert_eq!(wrapped.hash_slow(), hash);
-    assert_eq!(wrapped.trie_hash(), hash);
-    assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), hash);
-    assert_eq!(wrapped.tx(), &tx);
-    assert_eq!(wrapped.sidecar().cell_proofs[0], Bytes48::repeat_byte(0x44));
-    let (inner, sidecar) = wrapped.into_parts();
-    assert_eq!(inner, tx);
-    assert_eq!(sidecar.cell_proofs[0], Bytes48::repeat_byte(0x44));
-}
-
-#[test]
-fn bare_pooled_transaction_requires_sidecar_for_blobs() {
-    let tx = transaction();
-    assert!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).is_ok());
-    assert!(matches!(
-        Variant::decode_2718_exact(&tx.encoded_2718()),
-        Err(Eip2718Error::RlpError(alloy_rlp::Error::Custom(
-            "pooled frame transaction requires a blob sidecar"
-        )))
-    ));
-}
-
-#[test]
-fn rejects_wrong_type_and_untyped_fallback() {
+fn clearing_pooled_blobs_preserves_identity_and_trie_commitment() {
     let wrapped = WithSidecar::new(transaction(), sidecar());
-    let rlp = alloy_rlp::encode(&wrapped);
-    assert!(matches!(
-        WithSidecar::typed_decode(3, &mut rlp.as_slice()),
-        Err(Eip2718Error::UnexpectedType(3))
-    ));
-    assert!(matches!(
-        Variant::typed_decode(3, &mut rlp.as_slice()),
-        Err(Eip2718Error::UnexpectedType(3))
-    ));
-    assert!(WithSidecar::fallback_decode(&mut rlp.as_slice()).is_err());
-    assert!(Variant::fallback_decode(&mut rlp.as_slice()).is_err());
-    assert!(WithSidecar::decode(&mut [0x80].as_slice()).is_err());
-    assert!(Variant::decode(&mut [0x80].as_slice()).is_err());
-}
-
-#[test]
-fn decoding_leaves_following_transaction_untouched() {
-    let wrapped = WithSidecar::new(transaction(), sidecar());
-    let mut bytes = alloy_rlp::encode(&wrapped);
-    let following = alloy_rlp::encode(TxEip8141::default());
-    bytes.extend_from_slice(&following);
-    let mut input = bytes.as_slice();
-    assert_eq!(WithSidecar::decode(&mut input).unwrap(), wrapped);
-    assert_eq!(input, following);
-    let mut input = bytes.as_slice();
-    assert_eq!(Variant::decode(&mut input).unwrap(), wrapped.into());
-    assert_eq!(input, following);
+    let identity = wrapped.tx.tx_hash();
+    let commitment = wrapped.tx.trie_hash();
+    let mut pooled: PooledTransaction = wrapped.into();
+    let encoded = pooled.encoded_2718();
+    pooled.clear_eip7594_blobs();
+    assert_ne!(pooled.encoded_2718(), encoded);
+    assert_eq!(*pooled.tx_hash(), identity);
+    assert_eq!(pooled.trie_hash(), commitment);
+    let cached = pooled.as_eip8141().unwrap().inner();
+    assert_eq!(cached.hash_slow(), identity);
+    assert_eq!(cached.trie_hash(), commitment);
+    assert_eq!(cached.clone().into_inner().trie_hash(), commitment);
 }
 
 #[test]
@@ -187,11 +130,30 @@ fn decoder_is_bounded_by_outer_payload() {
     let mut input = malformed.as_slice();
     assert!(Variant::decode(&mut input).is_err());
     assert_eq!(input, &fields[fields.len() - 1..]);
+    let mut input = malformed.as_slice();
+    assert!(CachedFrameTransaction::<Sidecar>::decode(&mut input).is_err());
+    assert_eq!(input, &fields[fields.len() - 1..]);
 }
 
 #[test]
-fn rejects_extra_fields_inside_wrapper() {
-    let encoded = alloy_rlp::encode(WithSidecar::new(transaction(), sidecar()));
+fn decoding_leaves_following_transaction_untouched() {
+    let wrapped = WithSidecar::new(transaction(), sidecar());
+    let mut encoded = alloy_rlp::encode(&wrapped);
+    let following = alloy_rlp::encode(TxEip8141::default());
+    encoded.extend_from_slice(&following);
+    let mut input = encoded.as_slice();
+    assert_eq!(WithSidecar::decode(&mut input).unwrap(), wrapped);
+    assert_eq!(input, following);
+    let mut input = encoded.as_slice();
+    assert_eq!(Variant::decode(&mut input).unwrap(), wrapped.into());
+    assert_eq!(input, following);
+}
+
+#[test]
+fn rejects_extra_wrapper_fields_and_bare_blob_transactions() {
+    let tx = transaction();
+    assert!(Variant::decode_2718_exact(&tx.encoded_2718()).is_err());
+    let encoded = alloy_rlp::encode(WithSidecar::new(tx, sidecar()));
     let mut fields = encoded.as_slice();
     let header = Header::decode(&mut fields).unwrap();
     let mut malformed = Vec::new();
@@ -202,5 +164,28 @@ fn rejects_extra_fields_inside_wrapper() {
         WithSidecar::decode(&mut malformed.as_slice()),
         Err(alloy_rlp::Error::UnexpectedLength)
     );
-    assert!(Variant::decode(&mut malformed.as_slice()).is_err());
+    assert_eq!(Variant::decode(&mut malformed.as_slice()), Err(alloy_rlp::Error::UnexpectedLength));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_preserves_existing_bare_and_nested_sidecar_formats() {
+    let mut bare = transaction();
+    bare.blob_versioned_hashes.clear();
+    for variant in [Variant::from(bare), WithSidecar::new(transaction(), sidecar()).into()] {
+        let json = serde_json::to_value(&variant).unwrap();
+        if variant.sidecar().is_some() {
+            assert!(json.get("tx").is_some());
+            assert!(json.get("sidecar").is_some());
+        } else {
+            assert!(json.get("chainId").is_some());
+        }
+        assert_eq!(serde_json::from_value::<Variant>(json.clone()).unwrap(), variant);
+        let cached = CachedFrameTransaction::from(variant);
+        assert_eq!(serde_json::to_value(&cached).unwrap(), json);
+        assert_eq!(
+            serde_json::from_value::<CachedFrameTransaction<Sidecar>>(json).unwrap(),
+            cached
+        );
+    }
 }

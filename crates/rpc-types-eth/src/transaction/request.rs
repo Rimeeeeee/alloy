@@ -1,26 +1,28 @@
 //! Alloy basic Transaction Request type.
 
-use crate::{transaction::AccessList, Transaction, TransactionTrait};
+use crate::{transaction::AccessList, FrameRequest, Transaction, TransactionTrait};
 use alloc::{
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 use alloy_consensus::{
-    error::ValueError, transaction::Recovered, BlobTransactionSidecarVariant, SignableTransaction,
-    TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip4844WithSidecar, TxEip7702, TxEnvelope,
+    error::ValueError,
+    transaction::{Recovered, TxEip8141WithSidecar},
+    BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, SignableTransaction, TxEip1559,
+    TxEip2930, TxEip4844, TxEip4844Variant, TxEip4844WithSidecar, TxEip7702, TxEip8141, TxEnvelope,
     TxLegacy, TxType, Typed2718, TypedTransaction,
 };
-use alloy_eips::eip7702::SignedAuthorization;
+use alloy_eips::{
+    eip7702::SignedAuthorization,
+    eip8141::{Frame, FrameMode, TransactionFees},
+};
 use alloy_network_primitives::{TransactionBuilder4844, TransactionBuilder7702};
 use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, B256, U256};
 use core::{hash::Hash, str::FromStr};
 
 #[cfg(feature = "serde")]
-use alloy_eips::{
-    eip4844::{Blob, BlobTransactionSidecar, Bytes48},
-    eip7594::BlobTransactionSidecarEip7594,
-};
+use alloy_eips::eip4844::{Blob, BlobTransactionSidecar, Bytes48};
 
 /// Represents _all_ transaction requests to/from RPC.
 ///
@@ -31,7 +33,7 @@ use alloy_eips::{
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "serde", serde(remote = "Self", rename_all = "camelCase"))]
 #[doc(alias = "TxRequest")]
 pub struct TransactionRequest {
     /// The address of the transaction author.
@@ -111,6 +113,9 @@ pub struct TransactionRequest {
         )
     )]
     pub nonce: Option<u64>,
+    /// Reserved nonce keys for frame transactions, which must be empty.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub nonce_keys: Option<Vec<U256>>,
     /// The chain ID for the transaction.
     #[cfg_attr(
         feature = "serde",
@@ -156,6 +161,22 @@ pub struct TransactionRequest {
     /// Authorization list for EIP-7702 transactions.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub authorization_list: Option<Vec<SignedAuthorization>>,
+    /// Ordered frames for EIP-8141 frame transactions.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub frames: Option<Vec<FrameRequest>>,
+    /// Frame priority fee when it cannot fit in `u128`.
+    /// JSON uses `maxPriorityFeePerGas`; an explicit narrow field takes precedence.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub eip8141_priority_fee: Option<U256>,
+    /// Total frame transaction fee budget in wei.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub max_fee: Option<U256>,
+}
+
+struct FrameFields {
+    fees: TransactionFees,
+    hashes: Option<Vec<B256>>,
+    frames: Vec<Frame>,
 }
 
 impl TransactionRequest {
@@ -170,6 +191,11 @@ impl TransactionRequest {
     ///
     /// Note: This leaves the `from` field empty.
     pub fn from_transaction<T: TransactionTrait>(tx: T) -> Self {
+        if let Some(frame) = tx.frame_transaction() {
+            let mut request: Self = frame.clone().into();
+            request.from = None;
+            return request;
+        }
         let to = Some(tx.to().into());
         let gas = tx.gas_limit();
         let value = tx.value();
@@ -207,6 +233,11 @@ impl TransactionRequest {
             transaction_type: Some(tx_type),
             sidecar: None,
             authorization_list,
+            nonce_keys: None,
+            frames: None,
+
+            eip8141_priority_fee: None,
+            max_fee: None,
         }
     }
 
@@ -645,7 +676,10 @@ impl TransactionRequest {
             return Err(ValueError::new(self, "Missing 'to' field for Eip7702 transaction."));
         };
         let Some(to_address) = to.to().copied() else {
-            return Err(ValueError::new(self, "The field `to` can only be of type TxKind::Call(Address). Please change it accordingly."));
+            return Err(ValueError::new(
+                self,
+                "The field `to` can only be of type TxKind::Call(Address). Please change it accordingly.",
+            ));
         };
         let Some(nonce) = self.nonce else {
             return Err(ValueError::new(self, "Missing 'nonce' field for Eip7702 transaction."));
@@ -683,6 +717,94 @@ impl TransactionRequest {
         })
     }
 
+    /// Resolves frame fees. Explicit top-level fields override the full-width fallback.
+    fn resolved_frame_fees(&self) -> Result<TransactionFees, &'static str> {
+        Ok(TransactionFees {
+            max_fee: self.max_fee.ok_or("max_fee")?,
+            max_priority_fee_per_gas: self
+                .frame_priority_fee()
+                .ok_or("max_priority_fee_per_gas")?,
+        })
+    }
+
+    fn validate_8141_fields(&self) -> Result<FrameFields, &'static str> {
+        if self.max_fee_per_gas.is_some() || self.max_fee_per_blob_gas.is_some() {
+            return Err("per-resource fee caps are invalid for EIP-8141");
+        }
+        let sender = self.from.ok_or("sender")?;
+        self.nonce.ok_or("nonce")?;
+        let frames = self
+            .frames
+            .as_deref()
+            .ok_or("frames")?
+            .iter()
+            .cloned()
+            .map(Frame::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let fees = self.resolved_frame_fees()?;
+        let hashes = self.frame_blob_hashes()?;
+        let transaction = alloy_consensus::transaction::eip8141::TxEip8141Ref {
+            sender,
+            nonce: self.nonce.unwrap_or_default(),
+            nonce_keys: self.nonce_keys.as_deref(),
+            frames: &frames,
+            fees: &fees,
+            blob_versioned_hashes: &hashes,
+        };
+        transaction.validate().map_err(frame_validation_error)?;
+        Ok(FrameFields {
+            fees,
+            hashes: match hashes {
+                alloc::borrow::Cow::Owned(hashes) => Some(hashes),
+                alloc::borrow::Cow::Borrowed(_) => None,
+            },
+            frames,
+        })
+    }
+
+    /// Builds the canonical frame transaction. Use the sidecar builder for raw submission.
+    pub fn build_8141(self) -> Result<TxEip8141, ValueError<Self>> {
+        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
+            Ok(fields) => fields,
+            Err(error) => return Err(ValueError::new(self, error)),
+        };
+        Ok(self.into_frame_transaction(fees, hashes, frames))
+    }
+
+    // Called only after validate_8141_fields. Move the owned fields without revalidating or
+    // cloning.
+    fn into_frame_transaction(
+        self,
+        fees: TransactionFees,
+        hashes: Option<Vec<B256>>,
+        frames: Vec<Frame>,
+    ) -> TxEip8141 {
+        TxEip8141 {
+            chain_id: self.chain_id.unwrap_or(1),
+            nonce: self.nonce.unwrap_or_default(),
+            nonce_keys: self.nonce_keys,
+            sender: self.from.unwrap_or_default(),
+            frames,
+
+            fees,
+            blob_versioned_hashes: hashes.or(self.blob_versioned_hashes).unwrap_or_default(),
+        }
+    }
+
+    /// Builds a frame transaction with its EIP-7594 sidecar, moving the blob data.
+    pub fn build_8141_with_sidecar(
+        mut self,
+    ) -> Result<TxEip8141WithSidecar<BlobTransactionSidecarEip7594>, ValueError<Self>> {
+        let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
+            Ok(fields) => fields,
+            Err(error) => return Err(ValueError::new(self, error)),
+        };
+        let Some(BlobTransactionSidecarVariant::Eip7594(sidecar)) = self.sidecar.take() else {
+            return Err(ValueError::new(self, "Missing EIP-7594 sidecar"));
+        };
+        Ok(TxEip8141WithSidecar::new(self.into_frame_transaction(fees, hashes, frames), sidecar))
+    }
+
     fn check_reqd_fields(&self) -> Vec<&'static str> {
         let mut missing = Vec::with_capacity(12);
         if self.nonce.is_none() {
@@ -718,7 +840,12 @@ impl TransactionRequest {
     /// server due to conflicting keys, and should only be called before
     /// submission via rpc.
     pub fn trim_conflicting_keys(&mut self) {
-        match self.preferred_type() {
+        let preferred_type = self.preferred_type();
+        if preferred_type != TxType::Eip8141 {
+            self.eip8141_priority_fee = None;
+            self.max_fee = None;
+        }
+        match preferred_type {
             TxType::Legacy => {
                 self.max_fee_per_gas = None;
                 self.max_priority_fee_per_gas = None;
@@ -727,6 +854,7 @@ impl TransactionRequest {
                 self.sidecar = None;
                 self.access_list = None;
                 self.authorization_list = None;
+                self.frames = None;
             }
             TxType::Eip2930 => {
                 self.max_fee_per_gas = None;
@@ -735,6 +863,7 @@ impl TransactionRequest {
                 self.blob_versioned_hashes = None;
                 self.sidecar = None;
                 self.authorization_list = None;
+                self.frames = None;
             }
             TxType::Eip1559 => {
                 self.gas_price = None;
@@ -742,16 +871,28 @@ impl TransactionRequest {
                 self.blob_versioned_hashes = None;
                 self.sidecar = None;
                 self.authorization_list = None;
+                self.frames = None;
             }
             TxType::Eip4844 => {
                 self.gas_price = None;
                 self.authorization_list = None;
+                self.frames = None;
             }
             TxType::Eip7702 => {
                 self.gas_price = None;
                 self.max_fee_per_blob_gas = None;
                 self.blob_versioned_hashes = None;
                 self.sidecar = None;
+                self.frames = None;
+            }
+            TxType::Eip8141 => {
+                self.to = None;
+                self.gas_price = None;
+                self.gas = None;
+                self.value = None;
+                self.input = Default::default();
+                self.access_list = None;
+                self.authorization_list = None;
             }
         }
     }
@@ -825,7 +966,13 @@ impl TransactionRequest {
     /// assert_eq!(request.minimal_tx_type(), TxType::Eip4844);
     /// ```
     pub const fn minimal_tx_type(&self) -> TxType {
-        if self.authorization_list.is_some() {
+        if self.frames.is_some()
+            || self.nonce_keys.is_some()
+            || self.max_fee.is_some()
+            || self.eip8141_priority_fee.is_some()
+        {
+            TxType::Eip8141
+        } else if self.authorization_list.is_some() {
             TxType::Eip7702
         } else if self.has_eip4844_blob_data() {
             TxType::Eip4844
@@ -916,7 +1063,17 @@ impl TransactionRequest {
     /// assert_eq!(request.minimal_tx_type(), TxType::Legacy);
     /// ```
     pub const fn preferred_type(&self) -> TxType {
-        if self.authorization_list.is_some() {
+        if let Some(6) = self.transaction_type {
+            return TxType::Eip8141;
+        }
+
+        if self.frames.is_some()
+            || self.nonce_keys.is_some()
+            || self.max_fee.is_some()
+            || self.eip8141_priority_fee.is_some()
+        {
+            TxType::Eip8141
+        } else if self.authorization_list.is_some() {
             TxType::Eip7702
         } else if self.has_eip4844_blob_data() {
             TxType::Eip4844
@@ -943,6 +1100,7 @@ impl TransactionRequest {
             TxType::Eip1559 => self.complete_1559(),
             TxType::Eip4844 => self.complete_4844(),
             TxType::Eip7702 => self.complete_7702(),
+            TxType::Eip8141 => self.complete_8141(),
         } {
             Err((pref, missing))
         } else {
@@ -1027,6 +1185,53 @@ impl TransactionRequest {
         }
     }
 
+    /// Checks frame request completeness and structure, returning the first missing or invalid
+    /// field.
+    pub fn complete_8141(&self) -> Result<(), Vec<&'static str>> {
+        self.validate_8141_fields().map(|_| ()).map_err(|error| vec![error])
+    }
+
+    /// Returns whether proof data requires preserving fields covered by the signing hash.
+    /// Only claim-only protocol proof placeholders allow transaction filling.
+    pub fn has_frame_proofs(&self) -> bool {
+        self.frames.as_deref().is_some_and(|frames| {
+            frames.iter().any(|frame| {
+                frame.mode == FrameMode::Proof && frame.missing_protocol_proof_bytes() == 0
+            })
+        })
+    }
+
+    /// Returns the frame priority fee without narrowing it to the ordinary fee-field width.
+    pub fn frame_priority_fee(&self) -> Option<U256> {
+        self.max_priority_fee_per_gas.map(U256::from).or(self.eip8141_priority_fee)
+    }
+
+    /// Sets a frame priority fee while retaining the ordinary field for values that fit it.
+    pub fn set_frame_priority_fee(&mut self, fee: U256) {
+        self.max_priority_fee_per_gas = fee.try_into().ok();
+        self.eip8141_priority_fee = self.max_priority_fee_per_gas.is_none().then_some(fee);
+    }
+
+    /// Resolves frame blob hashes, rejecting sidecar formats or supplied hashes that disagree.
+    /// Returns borrowed hashes when no sidecar needs to be resolved.
+    pub fn frame_blob_hashes(&self) -> Result<alloc::borrow::Cow<'_, [B256]>, &'static str> {
+        match &self.sidecar {
+            Some(sidecar) => {
+                if !sidecar.is_eip7594() {
+                    return Err("EIP-8141 requires an EIP-7594 sidecar");
+                }
+                let hashes: Vec<_> = sidecar.versioned_hashes().collect();
+                if self.blob_versioned_hashes.as_ref().is_some_and(|supplied| *supplied != hashes) {
+                    return Err("blob hashes do not match sidecar commitments");
+                }
+                Ok(alloc::borrow::Cow::Owned(hashes))
+            }
+            None => Ok(alloc::borrow::Cow::Borrowed(
+                self.blob_versioned_hashes.as_deref().unwrap_or_default(),
+            )),
+        }
+    }
+
     /// Check if all necessary keys are present to build a legacy transaction,
     /// returning a list of keys that are missing.
     pub fn complete_legacy(&self) -> Result<(), Vec<&'static str>> {
@@ -1050,6 +1255,7 @@ impl TransactionRequest {
             TxType::Eip1559 => self.complete_1559().ok(),
             TxType::Eip4844 => self.complete_4844().ok(),
             TxType::Eip7702 => self.complete_7702().ok(),
+            TxType::Eip8141 => self.complete_8141().ok(),
         }?;
         Some(pref)
     }
@@ -1059,6 +1265,16 @@ impl TransactionRequest {
     /// When `Ok(...)` is returned, the `TypedTransaction` is guaranteed to be _complete_. Which
     /// is to say, that it is signable, and the signed version can be sent to the network.
     pub fn build_typed_tx(self) -> Result<TypedTransaction, Self> {
+        if self.preferred_type() == TxType::Eip8141 {
+            // The canonical envelope cannot carry frame sidecars. Providers use
+            // build_presigned_with_sidecar; manual callers use build_8141_with_sidecar.
+            if self.sidecar.is_some()
+                || self.blob_versioned_hashes.as_ref().is_some_and(|hashes| !hashes.is_empty())
+            {
+                return Err(self);
+            }
+            return self.build_8141().map(Into::into).map_err(ValueError::into_value);
+        }
         let Some(tx_type) = self.buildable_type() else {
             return Err(self);
         };
@@ -1070,6 +1286,9 @@ impl TransactionRequest {
             // `sidecar` is a hard requirement since this must be a _sendable_ transaction.
             TxType::Eip4844 => self.build_4844_with_sidecar().expect("checked)").into(),
             TxType::Eip7702 => self.build_7702().expect("checked)").into(),
+            TxType::Eip8141 => {
+                return self.build_8141().map(Into::into).map_err(ValueError::into_value);
+            }
         })
     }
 
@@ -1091,6 +1310,7 @@ impl TransactionRequest {
             TxType::Eip1559 => self.build_1559().map(Into::into),
             TxType::Eip4844 => self.build_4844_variant().map(Into::into),
             TxType::Eip7702 => self.build_7702().map(Into::into),
+            TxType::Eip8141 => self.build_8141().map(Into::into),
         }
         .map_err(|e| {
             let error = e.to_string();
@@ -1106,6 +1326,15 @@ impl TransactionRequest {
     pub fn build_typed_simulate_transaction(
         self,
     ) -> Result<alloy_consensus::EthereumTxEnvelope<TxEip4844>, ValueError<Self>> {
+        if self.preferred_type() == TxType::Eip8141 {
+            let FrameFields { fees, hashes, frames } = match self.validate_8141_fields() {
+                Ok(fields) => fields,
+                Err(error) => return Err(ValueError::new(self, error)),
+            };
+            return Ok(alloy_consensus::EthereumTxEnvelope::Eip8141(
+                alloy_primitives::Sealed::new(self.into_frame_transaction(fees, hashes, frames)),
+            ));
+        }
         let tx = self
             .build_consensus_tx()
             .map_err(|err| ValueError::new(err.tx, "Transaction is not buildable"))?;
@@ -1323,6 +1552,47 @@ impl From<TxEip7702> for TransactionRequest {
     }
 }
 
+impl From<TxEip8141> for TransactionRequest {
+    fn from(tx: TxEip8141) -> Self {
+        let ty = tx.ty();
+        let TxEip8141 {
+            chain_id,
+            nonce,
+            nonce_keys,
+            sender,
+            frames,
+
+            fees,
+            blob_versioned_hashes,
+            ..
+        } = tx;
+        Self {
+            from: Some(sender),
+            max_fee: Some(fees.max_fee),
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas.try_into().ok(),
+            nonce: Some(nonce),
+            nonce_keys,
+            chain_id: Some(chain_id),
+            blob_versioned_hashes: Some(blob_versioned_hashes),
+            transaction_type: Some(ty),
+            frames: Some(frames.into_iter().map(Into::into).collect()),
+
+            eip8141_priority_fee: (fees.max_priority_fee_per_gas > U256::from(u128::MAX))
+                .then_some(fees.max_priority_fee_per_gas),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<TxEip8141WithSidecar<BlobTransactionSidecarEip7594>> for TransactionRequest {
+    fn from(tx: TxEip8141WithSidecar<BlobTransactionSidecarEip7594>) -> Self {
+        let (tx, sidecar) = tx.into_parts();
+        let mut request: Self = tx.into();
+        request.sidecar = Some(sidecar.into());
+        request
+    }
+}
+
 impl From<TypedTransaction> for TransactionRequest {
     fn from(tx: TypedTransaction) -> Self {
         match tx {
@@ -1331,6 +1601,7 @@ impl From<TypedTransaction> for TransactionRequest {
             TypedTransaction::Eip1559(tx) => tx.into(),
             TypedTransaction::Eip4844(tx) => tx.into(),
             TypedTransaction::Eip7702(tx) => tx.into(),
+            TypedTransaction::Eip8141(tx) => tx.into(),
         }
     }
 }
@@ -1343,18 +1614,94 @@ impl<T: TransactionTrait> From<Recovered<T>> for TransactionRequest {
 
 impl From<TxEnvelope> for TransactionRequest {
     fn from(envelope: TxEnvelope) -> Self {
-        #[cfg(feature = "k256")]
-        let from = match &envelope {
-            TxEnvelope::Legacy(tx) => tx.recover_signer().ok(),
-            TxEnvelope::Eip2930(tx) => tx.recover_signer().ok(),
-            TxEnvelope::Eip1559(tx) => tx.recover_signer().ok(),
-            TxEnvelope::Eip4844(tx) => tx.recover_signer().ok(),
-            TxEnvelope::Eip7702(tx) => tx.recover_signer().ok(),
-        };
-        let req: Self = TypedTransaction::from(envelope).into();
-        #[cfg(feature = "k256")]
-        let req = Self { from, ..req };
-        req
+        match envelope {
+            TxEnvelope::Legacy(tx) => {
+                #[cfg(feature = "k256")]
+                {
+                    let from = tx.recover_signer().ok();
+                    let tx: Self = tx.strip_signature().into();
+                    if let Some(from) = from {
+                        tx.from(from)
+                    } else {
+                        tx
+                    }
+                }
+
+                #[cfg(not(feature = "k256"))]
+                {
+                    tx.strip_signature().into()
+                }
+            }
+            TxEnvelope::Eip2930(tx) => {
+                #[cfg(feature = "k256")]
+                {
+                    let from = tx.recover_signer().ok();
+                    let tx: Self = tx.strip_signature().into();
+                    if let Some(from) = from {
+                        tx.from(from)
+                    } else {
+                        tx
+                    }
+                }
+
+                #[cfg(not(feature = "k256"))]
+                {
+                    tx.strip_signature().into()
+                }
+            }
+            TxEnvelope::Eip1559(tx) => {
+                #[cfg(feature = "k256")]
+                {
+                    let from = tx.recover_signer().ok();
+                    let tx: Self = tx.strip_signature().into();
+                    if let Some(from) = from {
+                        tx.from(from)
+                    } else {
+                        tx
+                    }
+                }
+
+                #[cfg(not(feature = "k256"))]
+                {
+                    tx.strip_signature().into()
+                }
+            }
+            TxEnvelope::Eip4844(tx) => {
+                #[cfg(feature = "k256")]
+                {
+                    let from = tx.recover_signer().ok();
+                    let tx: Self = tx.strip_signature().into();
+                    if let Some(from) = from {
+                        tx.from(from)
+                    } else {
+                        tx
+                    }
+                }
+
+                #[cfg(not(feature = "k256"))]
+                {
+                    tx.strip_signature().into()
+                }
+            }
+            TxEnvelope::Eip7702(tx) => {
+                #[cfg(feature = "k256")]
+                {
+                    let from = tx.recover_signer().ok();
+                    let tx: Self = tx.strip_signature().into();
+                    if let Some(from) = from {
+                        tx.from(from)
+                    } else {
+                        tx
+                    }
+                }
+
+                #[cfg(not(feature = "k256"))]
+                {
+                    tx.strip_signature().into()
+                }
+            }
+            TxEnvelope::Eip8141(tx) => tx.into_inner().into(),
+        }
     }
 }
 
@@ -1363,7 +1710,10 @@ impl From<TxEnvelope> for TransactionRequest {
 pub(super) mod serde_bincode_compat {
     use crate::TransactionInput;
     use alloc::{borrow::Cow, vec::Vec};
-    use alloy_eips::eip2930::AccessList;
+    use alloy_eips::{
+        eip2930::AccessList,
+        eip8141::{FrameAddress, FrameMode},
+    };
     use alloy_primitives::{Address, Bytes, ChainId, TxKind, B256, U256};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
@@ -1407,6 +1757,8 @@ pub(super) mod serde_bincode_compat {
         pub data: Option<Cow<'a, Bytes>>,
         /// The nonce of the transaction.
         pub nonce: Option<u64>,
+        /// Reserved nonce keys, which must be empty.
+        pub nonce_keys: Option<Vec<U256>>,
         /// The chain ID for the transaction.
         pub chain_id: Option<ChainId>,
         /// An EIP-2930 access list, which lowers cost for accessing accounts and storages in the list. See [EIP-2930](https://eips.ethereum.org/EIPS/eip-2930) for more information.
@@ -1421,6 +1773,52 @@ pub(super) mod serde_bincode_compat {
         /// Authorization list for EIP-7702 transactions.
         pub authorization_list:
             Option<Vec<alloy_eips::eip7702::serde_bincode_compat::SignedAuthorization<'a>>>,
+        /// Ordered frames for EIP-8141 frame transactions.
+        pub frames: Option<Vec<FrameRequest>>,
+        /// Full-width frame priority fee.
+        pub eip8141_priority_fee: Option<U256>,
+        /// Total frame transaction fee budget in wei.
+        pub max_fee: Option<U256>,
+    }
+
+    /// Bincode-compatible frame request without omitted fields.
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct FrameRequest {
+        mode: FrameMode,
+        flags: u8,
+        target: FrameAddress,
+        execution_gas: Option<u64>,
+        state_gas: Option<u64>,
+        value: U256,
+        data: Bytes,
+    }
+
+    impl From<&crate::FrameRequest> for FrameRequest {
+        fn from(frame: &crate::FrameRequest) -> Self {
+            Self {
+                mode: frame.mode,
+                flags: frame.flags,
+                target: frame.target,
+                execution_gas: frame.execution_gas,
+                state_gas: frame.state_gas,
+                value: frame.value,
+                data: frame.data.clone(),
+            }
+        }
+    }
+
+    impl From<FrameRequest> for crate::FrameRequest {
+        fn from(frame: FrameRequest) -> Self {
+            Self {
+                mode: frame.mode,
+                flags: frame.flags,
+                target: frame.target,
+                execution_gas: frame.execution_gas,
+                state_gas: frame.state_gas,
+                value: frame.value,
+                data: frame.data,
+            }
+        }
     }
 
     impl<'a> From<&'a super::TransactionRequest> for TransactionRequest<'a> {
@@ -1437,6 +1835,7 @@ pub(super) mod serde_bincode_compat {
                 input: value.input.input.as_ref().map(Cow::Borrowed),
                 data: value.input.data.as_ref().map(Cow::Borrowed),
                 nonce: value.nonce,
+                nonce_keys: value.nonce_keys.clone(),
                 chain_id: value.chain_id,
                 access_list: value.access_list.as_ref().map(Cow::Borrowed),
                 transaction_type: value.transaction_type,
@@ -1446,6 +1845,10 @@ pub(super) mod serde_bincode_compat {
                     .authorization_list
                     .as_ref()
                     .map(|auths| auths.iter().map(Into::into).collect()),
+                frames: value.frames.as_ref().map(|frames| frames.iter().map(Into::into).collect()),
+
+                eip8141_priority_fee: value.eip8141_priority_fee,
+                max_fee: value.max_fee,
             }
         }
     }
@@ -1466,6 +1869,7 @@ pub(super) mod serde_bincode_compat {
                     data: value.data.map(Cow::into_owned),
                 },
                 nonce: value.nonce,
+                nonce_keys: value.nonce_keys.clone(),
                 chain_id: value.chain_id,
                 access_list: value.access_list.map(|list| list.into_owned()),
                 transaction_type: value.transaction_type,
@@ -1476,6 +1880,10 @@ pub(super) mod serde_bincode_compat {
                 authorization_list: value
                     .authorization_list
                     .map(|list| list.into_iter().map(Into::into).collect()),
+                frames: value.frames.map(|frames| frames.into_iter().map(Into::into).collect()),
+
+                eip8141_priority_fee: value.eip8141_priority_fee,
+                max_fee: value.max_fee,
             }
         }
     }
@@ -1504,6 +1912,7 @@ pub(super) mod serde_bincode_compat {
     #[cfg(test)]
     mod tests {
         use crate::TransactionRequest;
+        use alloy_primitives::U256;
         use arbitrary::Arbitrary;
         use bincode::config;
         use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -1511,6 +1920,43 @@ pub(super) mod serde_bincode_compat {
         use serde_with::serde_as;
 
         use super::super::serde_bincode_compat;
+
+        #[test]
+        fn frame_full_width_fees_and_nonce_keys_bincode_roundtrip() {
+            #[serde_as]
+            #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+            struct Data {
+                #[serde_as(as = "serde_bincode_compat::TransactionRequest")]
+                transaction: TransactionRequest,
+            }
+            let tx = alloy_consensus::TxEip8141 {
+                nonce_keys: Some(vec![U256::from(1), U256::MAX]),
+                nonce: 128,
+                frames: vec![Default::default()],
+                fees: alloy_eips::eip8141::TransactionFees {
+                    max_fee: U256::MAX,
+                    max_priority_fee_per_gas: U256::MAX,
+                },
+                ..Default::default()
+            };
+            let data = Data { transaction: tx.clone().into() };
+            let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
+            let (decoded, _) =
+                bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
+            assert_eq!(decoded, data);
+            assert_eq!(
+                decoded.transaction.build_8141().unwrap_err().to_string(),
+                "nonce keys must be empty"
+            );
+            let mut partial = data;
+            let frame = &mut partial.transaction.frames.as_mut().unwrap()[0];
+            frame.execution_gas = None;
+            frame.state_gas = Some(0);
+            let encoded = bincode::serde::encode_to_vec(&partial, config::legacy()).unwrap();
+            let (decoded, _) =
+                bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
+            assert_eq!(decoded, partial);
+        }
 
         #[test]
         fn test_tx_request_bincode_roundtrip() {
@@ -1748,7 +2194,9 @@ pub struct BuildTransactionErr<T = TransactionRequest> {
 
 /// Error thrown when both `data` and `input` fields are set and not equal.
 #[derive(Debug, Default, thiserror::Error)]
-#[error("both \"data\" and \"input\" are set and not equal. Please use \"input\" to pass transaction call data")]
+#[error(
+    "both \"data\" and \"input\" are set and not equal. Please use \"input\" to pass transaction call data"
+)]
 #[doc(alias = "TxInputError")]
 #[non_exhaustive]
 pub struct TransactionInputError;
@@ -1800,10 +2248,38 @@ where
         (_, _, Some(_), Some(_)) => {
             return Err(serde::de::Error::custom(
                 "Both 'cellProofs' and 'proofs' cannot be present",
-            ))
+            ));
         }
         _ => None,
     })
+}
+
+const fn frame_validation_error(
+    error: alloy_consensus::transaction::eip8141::TxEip8141ValidationError,
+) -> &'static str {
+    use alloy_consensus::transaction::eip8141::TxEip8141ValidationError as Error;
+    match error {
+        Error::NonceKeys(reason) => reason,
+        Error::FrameCount(_) => "EIP-8141 transaction must contain between 1 and 64 frames",
+        Error::ExhaustedLegacyNonce => "account nonce is exhausted",
+        Error::BlobCount(_) => "too many blob versioned hashes",
+        Error::BlobVersion { .. } => "invalid EIP-4844 versioned hash",
+        Error::Proof(_) => "invalid EIP-8141 proof prefix",
+        Error::ReservedFlags { .. } => "reserved EIP-8141 frame flag is set",
+        Error::ValueOutsideSenderFrame { .. } => "frame value is only valid in sender mode",
+        Error::ExecutionApprovalTarget { .. } => {
+            "execution approval target must resolve to the transaction sender"
+        }
+        Error::AtomicBatch { .. } => "invalid atomic EIP-8141 frame",
+        Error::ApprovalInAtomicBatch { .. } => {
+            "atomic batch frames must not approve payment or execution"
+        }
+        Error::ExpiryVerifier { .. } => "invalid expiry verifier frame",
+        Error::FrameGasOverflow => "total frame gas overflows u64",
+        Error::ExecutionGasLimit(_) => {
+            "EIP-8141 transaction exceeds the EIP-7825 execution gas cap"
+        }
+    }
 }
 
 #[cfg(test)]

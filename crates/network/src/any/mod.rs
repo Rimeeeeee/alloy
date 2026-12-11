@@ -63,6 +63,15 @@ pub struct AnyNetwork {
 }
 
 impl Network for AnyNetwork {
+    fn try_into_presigned(tx: Self::UnsignedTx) -> Result<Self::TxEnvelope, Self::UnsignedTx> {
+        match tx {
+            AnyTypedTransaction::Ethereum(tx) => crate::Ethereum::try_into_presigned(tx)
+                .map(AnyTxEnvelope::Ethereum)
+                .map_err(AnyTypedTransaction::Ethereum),
+            tx => Err(tx),
+        }
+    }
+
     type TxType = AnyTxType;
 
     type TxEnvelope = AnyTxEnvelope;
@@ -487,7 +496,7 @@ impl TransactionResponse for AnyRpcTransaction {
     }
 
     fn gas_price(&self) -> Option<u128> {
-        self.inner.effective_gas_price
+        self.inner.effective_gas_price.map(|price| price.saturating_to())
     }
 }
 

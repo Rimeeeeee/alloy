@@ -45,6 +45,9 @@ pub use gas::{
 
 mod join_fill;
 pub use join_fill::JoinFill;
+
+mod frame;
+pub use frame::FrameGasFiller;
 use tracing::error;
 
 #[cfg(feature = "pubsub")]
@@ -72,8 +75,10 @@ use std::marker::PhantomData;
 
 /// The recommended filler, a preconfigured set of layers handling gas estimation, nonce
 /// management, and chain-id fetching.
-pub type RecommendedFiller =
-    JoinFill<JoinFill<JoinFill<Identity, GasFiller>, NonceFiller>, ChainIdFiller>;
+pub type RecommendedFiller = JoinFill<
+    FrameGasFiller,
+    JoinFill<JoinFill<JoinFill<Identity, GasFiller>, NonceFiller>, ChainIdFiller>,
+>;
 
 /// Error type for failures in the `fill_envelope` function.
 #[derive(Debug, thiserror::Error)]
@@ -823,6 +828,7 @@ where
         match self.fill(tx).await? {
             // A local signer (e.g. `WalletFiller`) already produced the signed envelope.
             SendableTx::Envelope(envelope) => Ok(envelope.encoded_2718().into()),
+            SendableTx::EnvelopeWithSidecar { encoded, .. } => Ok(encoded),
             SendableTx::Builder(tx) => {
                 if let FillerControlFlow::Missing(missing) = self.filler.status(&tx) {
                     let message = format!("missing properties: {missing:?}");
@@ -848,7 +854,9 @@ where
         tx: N::TransactionRequest,
     ) -> TransportResult<N::TxEnvelope> {
         match self.fill(tx).await? {
-            SendableTx::Envelope(envelope) => Ok(envelope),
+            SendableTx::Envelope(envelope) | SendableTx::EnvelopeWithSidecar { envelope, .. } => {
+                Ok(envelope)
+            }
             SendableTx::Builder(tx) => {
                 if let FillerControlFlow::Missing(missing) = self.filler.status(&tx) {
                     let message = format!("missing properties: {missing:?}");
@@ -927,8 +935,10 @@ pub trait RecommendedFillers: Network {
 }
 
 impl RecommendedFillers for Ethereum {
-    type RecommendedFillers =
-        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>;
+    type RecommendedFillers = JoinFill<
+        FrameGasFiller,
+        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>,
+    >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {
         Default::default()
@@ -936,8 +946,10 @@ impl RecommendedFillers for Ethereum {
 }
 
 impl RecommendedFillers for AnyNetwork {
-    type RecommendedFillers =
-        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>;
+    type RecommendedFillers = JoinFill<
+        FrameGasFiller,
+        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>,
+    >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {
         Default::default()
@@ -1226,6 +1238,37 @@ mod tests {
             let envelope = provider.fill_and_sign_transaction(tx).await.unwrap();
             assert_eq!(alloy_consensus::Transaction::chain_id(&envelope), Some(1337));
         }
+    }
+
+    #[tokio::test]
+    async fn sign_transaction_preserves_frame_sidecar_bytes() {
+        let asserter = alloy_transport::mock::Asserter::new();
+        let signer = alloy_signer_local::PrivateKeySigner::random();
+        let sender = signer.address();
+        let provider = crate::ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .wallet(signer)
+            .connect_mocked_client(asserter.clone());
+        let sidecar = alloy_eips::eip7594::BlobTransactionSidecarEip7594::new(
+            vec![alloy_eips::eip4844::Blob::default()],
+            vec![alloy_eips::eip4844::Bytes48::default()],
+            vec![alloy_eips::eip4844::Bytes48::default(); alloy_eips::eip7594::CELLS_PER_EXT_BLOB],
+        );
+        let request = TransactionRequest {
+            transaction_type: Some(alloy_eips::eip8141::FRAME_TX_TYPE),
+            from: Some(sender),
+            chain_id: Some(1),
+            nonce: Some(7),
+            frames: Some(vec![alloy_eips::eip8141::Frame::default().into()]),
+            max_fee: Some(U256::from(1_000_000)),
+            max_priority_fee_per_gas: Some(1),
+            sidecar: Some(sidecar.into()),
+            ..Default::default()
+        };
+        let expected = request.clone().build_8141_with_sidecar().unwrap().encoded_2718();
+        let signed = provider.sign_transaction(request).await.unwrap();
+        assert_eq!(signed.as_ref(), expected);
+        assert!(asserter.requests().is_empty());
     }
 
     #[tokio::test]
