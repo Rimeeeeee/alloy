@@ -270,6 +270,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip7928"
 version = "0.4.13"
+source = "git+https://github.com/lean-apple/alloy-eips?rev=2c2f8401b44b611a863a8367aaa9e6832e0b24ef#2c2f8401b44b611a863a8367aaa9e6832e0b24ef"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -283,6 +284,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip8141"
 version = "0.2.0"
+source = "git+https://github.com/lean-apple/alloy-eips?rev=2c2f8401b44b611a863a8367aaa9e6832e0b24ef#2c2f8401b44b611a863a8367aaa9e6832e0b24ef"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
