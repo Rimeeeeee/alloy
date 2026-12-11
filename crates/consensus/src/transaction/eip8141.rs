@@ -13,8 +13,9 @@ use alloy_eips::{
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
         constants::{
-            FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST,
-            FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN, FRAME_TX_TYPE, MAX_FRAMES, TX_VALUE_COST,
+            FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_FLOOR_GAS_PER_BYTE,
+            FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST, FRAME_TX_TYPE, MAX_FRAMES,
+            TX_VALUE_COST,
         },
         validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
         TransactionFees,
@@ -1279,15 +1280,12 @@ impl TxEip8141Ref<'_> {
 
     /// Calculates the calldata floor gas for this frame transaction.
     pub fn calculate_calldata_floor(&self) -> u64 {
+        let content_bytes = self
+            .frames
+            .iter()
+            .fold(0u64, |bytes, frame| bytes.saturating_add(frame.length() as u64));
         FRAME_TX_INTRINSIC_COST
-            .saturating_add((self.frames.len() as u64).saturating_mul(FRAME_TX_PER_FRAME_COST))
-            .saturating_add(self.value_transfer_gas())
-            // EIP-7976 charges every calldata byte as four floor tokens.
-            .saturating_add(
-                self.frame_calldata_len()
-                    .saturating_mul(4)
-                    .saturating_mul(FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN),
-            )
+            .saturating_add(content_bytes.saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE))
     }
 }
 
@@ -2086,9 +2084,7 @@ mod tests {
         assert_eq!(tx.total_frame_state_gas_limit(), 7);
         assert_eq!(tx.frame_calldata_tokens(), calldata_tokens);
         assert_eq!(tx.frame_calldata_len(), calldata_len);
-        let floor = FRAME_TX_INTRINSIC_COST
-            + 2 * FRAME_TX_PER_FRAME_COST
-            + calldata_len * 4 * FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN;
+        let floor = FRAME_TX_INTRINSIC_COST + 20 * FRAME_TX_FLOOR_GAS_PER_BYTE;
         let floor_with_state = floor + tx.total_frame_state_gas_limit();
         assert_eq!(tx.calculate_gas_limit(), expected.max(floor_with_state));
         assert_eq!(tx.gas_limit(), expected.max(floor_with_state));
@@ -2096,25 +2092,38 @@ mod tests {
     }
 
     #[test]
-    fn fixed_fields_and_rlp_headers_are_not_charged_as_calldata() {
-        let tx = TxEip8141 {
-            frames: vec![Frame {
-                mode: FrameMode::Sender,
-                flags: ApprovalScope::ExecutionAndPayment.into(),
-                target: Address::repeat_byte(0x44).into(),
-                limits: FrameLimits { execution: u64::MAX, state: u64::MAX },
-                value: U256::MAX,
-                data: Bytes::new(),
-            }],
-            ..Default::default()
-        };
-
-        assert_eq!(tx.frame_calldata_tokens(), 0);
-        assert_eq!(tx.frame_calldata_len(), 0);
-        assert_eq!(
-            tx.calculate_calldata_floor(),
-            FRAME_TX_INTRINSIC_COST + FRAME_TX_PER_FRAME_COST + TX_VALUE_COST
-        );
+    fn floor_prices_encoded_frames_and_excludes_blob_hashes() {
+        for length in [0, 1, 47, 48, 55, 56, 255, 256, 65_535, 65_536] {
+            for target in [FrameAddress::default(), Address::repeat_byte(0x44).into()] {
+                for wide_fields in [false, true] {
+                    let mut frame = Frame {
+                        mode: FrameMode::Sender,
+                        target,
+                        data: vec![0x80; length].into(),
+                        ..Default::default()
+                    };
+                    if wide_fields {
+                        frame.flags = ApprovalScope::ExecutionAndPayment.into();
+                        frame.limits = FrameLimits { execution: u64::MAX, state: u64::MAX };
+                        frame.value = U256::MAX;
+                    }
+                    let encoded_length = alloy_rlp::encode(&frame).len() as u64;
+                    if !wide_fields && target.is_empty() {
+                        if length == 47 {
+                            assert_eq!(encoded_length, 56);
+                        } else if length == 48 {
+                            assert_eq!(encoded_length, 58);
+                        }
+                    }
+                    let mut tx = TxEip8141 { frames: vec![frame], ..Default::default() };
+                    let expected =
+                        FRAME_TX_INTRINSIC_COST + encoded_length * FRAME_TX_FLOOR_GAS_PER_BYTE;
+                    assert_eq!(tx.calculate_calldata_floor(), expected);
+                    tx.blob_versioned_hashes = vec![B256::repeat_byte(1); 6];
+                    assert_eq!(tx.calculate_calldata_floor(), expected);
+                }
+            }
+        }
     }
 }
 
@@ -2294,7 +2303,7 @@ mod upstream_tests {
         data[0] = 1;
         tx.frames[0] = Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() };
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 12_000 + 475 + 164 * 64);
+        assert_eq!(tx.gas_limit(), 12_000 + 175 * 64);
     }
 
     #[test]
@@ -2335,7 +2344,8 @@ mod upstream_tests {
         tx.frames[0].flags = ApprovalScope::ExecutionAndPayment as u8;
         // Include intrinsic gas in G, and reserve both execution and state gas.
         tx.frames[0].limits.state = 10_000;
-        tx.frames[0].limits.execution = 100_000 - tx.gas_limit();
+        tx.frames[0].limits.execution =
+            100_000 - tx.calculate_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST);
         tx.fees = TransactionFees {
             max_fee: U256::from(300_000),
             max_priority_fee_per_gas: U256::from(2),
@@ -2820,7 +2830,7 @@ mod upstream_tests {
             Frame { mode: FrameMode::Proof, data: vec![3; 64 + 65].into(), ..Default::default() },
         );
         let fixed = 12_000 + 2 * 475;
-        let floor = fixed + (2 + 64 + 65) * 64;
+        let floor = 12_000 + 153 * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
@@ -2834,9 +2844,9 @@ mod upstream_tests {
         let mut tx = valid_tx();
         tx.frames[0].mode = FrameMode::Sender;
         tx.frames[0].value = U256::from(1);
-        for target in [FrameAddress::default(), tx.sender.into()] {
+        for (target, expected) in [(FrameAddress::default(), 12_576), (tx.sender.into(), 13_856)] {
             tx.frames[0].target = target;
-            assert_eq!(tx.gas_limit(), 12_475);
+            assert_eq!(tx.gas_limit(), expected);
         }
         tx.frames[0].target = Address::repeat_byte(1).into();
         assert_eq!(tx.gas_limit(), 18_475);
