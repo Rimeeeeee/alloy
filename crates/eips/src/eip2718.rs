@@ -164,9 +164,11 @@ pub trait Decodable2718: Sized {
     /// without the RLP string wrapper. Successful decoding therefore does not establish canonical
     /// network encoding, and re-encoding may produce different bytes. Requiring the wrapper would
     /// be a breaking change for callers relying on this behavior. Use [`Self::decode_2718`] when
-    /// decoding the direct EIP-2718 format.
+    /// decoding the direct EIP-2718 format. An [EIP-8141] frame transaction must be wrapped, since
+    /// its SSZ body is not self-delimiting and would absorb what follows it in a list.
     ///
     /// [EIP-2718]: https://eips.ethereum.org/EIPS/eip-2718
+    /// [EIP-8141]: https://eips.ethereum.org/EIPS/eip-8141
     fn network_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
         // Keep the original buffer around by copying it.
         let mut h_decode = *buf;
@@ -182,19 +184,27 @@ pub trait Decodable2718: Sized {
         let has_string_header = h_decode.len() < buf.len();
         *buf = h_decode;
 
-        let remaining_len = buf.len();
-        if remaining_len == 0 || remaining_len < h.payload_length {
+        if buf.is_empty() || (has_string_header && h.payload_length == 0) {
             return Err(alloy_rlp::Error::InputTooShort.into());
         }
-
-        let ty = buf.get_u8();
-        let tx = Self::typed_decode(ty, buf)?;
-
-        let bytes_consumed = remaining_len - buf.len();
-        if has_string_header && bytes_consumed != h.payload_length {
-            return Err(alloy_rlp::Error::UnexpectedLength.into());
+        if !has_string_header {
+            let ty = buf.get_u8();
+            if ty == crate::eip8141::FRAME_TX_TYPE {
+                return Err(alloy_rlp::Error::Custom("unwrapped frame transaction").into());
+            }
+            return Self::typed_decode(ty, buf);
         }
 
+        // Bound the envelope to the string, since an SSZ body spans the rest of its input.
+        let input = *buf;
+        let (mut envelope, rest) =
+            input.split_at_checked(h.payload_length).ok_or(alloy_rlp::Error::InputTooShort)?;
+        let ty = envelope.get_u8();
+        let tx = Self::typed_decode(ty, &mut envelope)?;
+        if !envelope.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into());
+        }
+        *buf = rest;
         Ok(tx)
     }
 }
@@ -283,6 +293,14 @@ pub trait Encodable2718: Typed2718 + Sized + Send + Sync {
         keccak256(self.encoded_2718())
     }
 
+    /// Encodes the value committed to in a transactions or receipts trie.
+    ///
+    /// This is the 2718 encoding, unless the type commits to a different value, as an EIP-8141
+    /// frame transaction commits to its type and hash tree root, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L404>.
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.encode_2718(out);
+    }
+
     /// Seal the encodable, by encoding and hashing it.
     #[auto_impl(keep_default_for(&))]
     fn seal(self) -> Sealed<Self> {
@@ -337,6 +355,10 @@ impl<T: Encodable2718> Encodable2718 for Sealed<T> {
     fn trie_hash(&self) -> B256 {
         self.hash()
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.inner().encode_trie_value(out);
+    }
 }
 
 impl<T: Encodable2718 + Clone> Encodable2718 for Cow<'_, T> {
@@ -350,6 +372,10 @@ impl<T: Encodable2718 + Clone> Encodable2718 for Cow<'_, T> {
 
     fn trie_hash(&self) -> B256 {
         (**self).trie_hash()
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        (**self).encode_trie_value(out)
     }
 }
 
@@ -520,6 +546,13 @@ impl<L: Encodable2718, R: Encodable2718> Encodable2718 for either::Either<L, R> 
         match self {
             Self::Left(l) => l.trie_hash(),
             Self::Right(r) => r.trie_hash(),
+        }
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Left(l) => l.encode_trie_value(out),
+            Self::Right(r) => r.encode_trie_value(out),
         }
     }
 }

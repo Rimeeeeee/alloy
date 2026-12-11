@@ -187,6 +187,10 @@ impl<T: Encodable2718> Encodable2718 for Recovered<T> {
     fn trie_hash(&self) -> B256 {
         self.inner.trie_hash()
     }
+
+    fn encode_trie_value(&self, out: &mut dyn alloy_rlp::BufMut) {
+        self.inner.encode_trie_value(out)
+    }
 }
 
 impl<T> AsRef<Self> for Recovered<T> {

@@ -15,7 +15,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip7702::SignedAuthorization,
-    eip8141::{Frame, FrameMode, TransactionFees},
+    eip8141::{Frame, TransactionFees},
 };
 use alloy_network_primitives::{TransactionBuilder4844, TransactionBuilder7702};
 use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, B256, U256};
@@ -164,6 +164,11 @@ pub struct TransactionRequest {
     /// Ordered frames for EIP-8141 frame transactions.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub frames: Option<Vec<FrameRequest>>,
+    /// Proofs of the leading EIP-8141 proof frames, in frame order.
+    ///
+    /// JSON names it `frameProofs`, since the blob sidecar fields already use `proofs`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub frame_proofs: Option<Vec<Bytes>>,
     /// Full-width frame fee storage when the priority fee cannot fit in `u128`.
     /// JSON uses the canonical top-level fee fields. Explicit fields override these values.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -235,6 +240,7 @@ impl TransactionRequest {
             authorization_list,
             nonce_keys: None,
             frames: None,
+            frame_proofs: None,
 
             eip8141_fees: None,
             max_fee: None,
@@ -763,10 +769,11 @@ impl TransactionRequest {
         let transaction = alloy_consensus::transaction::eip8141::TxEip8141Ref {
             sender,
             nonce: self.nonce.unwrap_or_default(),
-            nonce_keys: self.nonce_keys.as_deref(),
+            nonce_keys: self.nonce_keys.as_deref().unwrap_or_default(),
             frames: &frames,
             fees: &fees,
             blob_versioned_hashes: &hashes,
+            proofs: self.frame_proofs.as_deref(),
         };
         transaction.validate().map_err(frame_validation_error)?;
         Ok(FrameFields {
@@ -799,12 +806,13 @@ impl TransactionRequest {
         TxEip8141 {
             chain_id: self.chain_id.unwrap_or(1),
             nonce: self.nonce.unwrap_or_default(),
-            nonce_keys: self.nonce_keys,
+            nonce_keys: self.nonce_keys.unwrap_or_default(),
             sender: self.from.unwrap_or_default(),
             frames,
 
             fees,
             blob_versioned_hashes: hashes.or(self.blob_versioned_hashes).unwrap_or_default(),
+            proofs: self.frame_proofs.unwrap_or_default(),
         }
     }
 
@@ -1208,14 +1216,9 @@ impl TransactionRequest {
         self.validate_8141_fields().map(|_| ()).map_err(|error| vec![error])
     }
 
-    /// Returns whether proof data requires preserving fields covered by the signing hash.
-    /// Only claim-only protocol proof placeholders allow transaction filling.
-    pub fn has_frame_proofs(&self) -> bool {
-        self.frames.as_deref().is_some_and(|frames| {
-            frames.iter().any(|frame| {
-                frame.mode == FrameMode::Proof && frame.missing_protocol_proof_bytes() == 0
-            })
-        })
+    /// Returns whether frame proofs are supplied, so filling must preserve the signed fields.
+    pub const fn has_frame_proofs(&self) -> bool {
+        self.frame_proofs.is_some()
     }
 
     /// Check if all necessary keys are present to build a legacy transaction,
@@ -1550,18 +1553,19 @@ impl From<TxEip8141> for TransactionRequest {
 
             fees,
             blob_versioned_hashes,
-            ..
+            proofs,
         } = tx;
         Self {
             from: Some(sender),
             max_fee: Some(fees.max_fee),
             max_priority_fee_per_gas: fees.max_priority_fee_per_gas.try_into().ok(),
             nonce: Some(nonce),
-            nonce_keys,
+            nonce_keys: (!nonce_keys.is_empty()).then_some(nonce_keys),
             chain_id: Some(chain_id),
             blob_versioned_hashes: Some(blob_versioned_hashes),
             transaction_type: Some(ty),
             frames: Some(frames.into_iter().map(Into::into).collect()),
+            frame_proofs: (!proofs.is_empty()).then_some(proofs),
 
             eip8141_fees: (fees.max_priority_fee_per_gas > U256::from(u128::MAX)).then_some(fees),
             ..Default::default()
@@ -1695,10 +1699,7 @@ impl From<TxEnvelope> for TransactionRequest {
 pub(super) mod serde_bincode_compat {
     use crate::TransactionInput;
     use alloc::{borrow::Cow, vec::Vec};
-    use alloy_eips::{
-        eip2930::AccessList,
-        eip8141::{FrameAddress, FrameMode},
-    };
+    use alloy_eips::{eip2930::AccessList, eip8141::FrameMode};
     use alloy_primitives::{Address, Bytes, ChainId, TxKind, B256, U256};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
@@ -1760,6 +1761,8 @@ pub(super) mod serde_bincode_compat {
             Option<Vec<alloy_eips::eip7702::serde_bincode_compat::SignedAuthorization<'a>>>,
         /// Ordered frames for EIP-8141 frame transactions.
         pub frames: Option<Vec<FrameRequest>>,
+        /// Proofs of the leading EIP-8141 proof frames.
+        pub frame_proofs: Option<Cow<'a, Vec<Bytes>>>,
         /// Full-width frame fees.
         pub eip8141_fees: Option<alloy_eips::eip8141::TransactionFees>,
         /// Total frame transaction fee budget in wei.
@@ -1771,7 +1774,7 @@ pub(super) mod serde_bincode_compat {
     pub struct FrameRequest {
         mode: FrameMode,
         flags: u8,
-        target: FrameAddress,
+        target: Address,
         execution_gas: Option<u64>,
         state_gas: Option<u64>,
         value: U256,
@@ -1831,6 +1834,7 @@ pub(super) mod serde_bincode_compat {
                     .as_ref()
                     .map(|auths| auths.iter().map(Into::into).collect()),
                 frames: value.frames.as_ref().map(|frames| frames.iter().map(Into::into).collect()),
+                frame_proofs: value.frame_proofs.as_ref().map(Cow::Borrowed),
 
                 eip8141_fees: value.eip8141_fees,
                 max_fee: value.max_fee,
@@ -1866,6 +1870,7 @@ pub(super) mod serde_bincode_compat {
                     .authorization_list
                     .map(|list| list.into_iter().map(Into::into).collect()),
                 frames: value.frames.map(|frames| frames.into_iter().map(Into::into).collect()),
+                frame_proofs: value.frame_proofs.map(Cow::into_owned),
 
                 eip8141_fees: value.eip8141_fees,
                 max_fee: value.max_fee,
@@ -1915,7 +1920,7 @@ pub(super) mod serde_bincode_compat {
                 transaction: TransactionRequest,
             }
             let tx = alloy_consensus::TxEip8141 {
-                nonce_keys: Some(vec![U256::from(1), U256::MAX]),
+                nonce_keys: vec![U256::from(1), U256::MAX],
                 nonce: 128,
                 frames: vec![Default::default()],
                 fees: alloy_eips::eip8141::TransactionFees {
@@ -1924,12 +1929,15 @@ pub(super) mod serde_bincode_compat {
                 },
                 ..Default::default()
             };
-            let data = Data { transaction: tx.clone().into() };
+            let data = Data { transaction: tx.into() };
             let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
             let (decoded, _) =
                 bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
             assert_eq!(decoded, data);
-            assert_eq!(decoded.transaction.build_8141().unwrap(), tx);
+            assert_eq!(
+                decoded.transaction.build_8141().unwrap_err().to_string(),
+                "nonce keys must be empty"
+            );
             let mut partial = data;
             let frame = &mut partial.transaction.frames.as_mut().unwrap()[0];
             frame.execution_gas = None;
@@ -2247,6 +2255,8 @@ const fn frame_validation_error(
         Error::BlobCount(_) => "too many blob versioned hashes",
         Error::BlobVersion { .. } => "invalid EIP-4844 versioned hash",
         Error::Proof(_) => "invalid EIP-8141 proof prefix",
+        Error::ProofCount { .. } => "frame proof count does not match the proof frames",
+        Error::ProofLength { .. } => "frame proof length does not match its frame",
         Error::ReservedFlags { .. } => "reserved EIP-8141 frame flag is set",
         Error::ValueOutsideSenderFrame { .. } => "frame value is only valid in sender mode",
         Error::ExecutionApprovalTarget { .. } => {

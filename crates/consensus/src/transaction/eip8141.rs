@@ -13,19 +13,18 @@ use alloy_eips::{
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
         constants::{
-            FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_FLOOR_GAS_PER_BYTE,
+            DOMAIN_FRAME_TX, FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_FLOOR_GAS_PER_BYTE,
             FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST, FRAME_TX_TYPE, MAX_FRAMES,
-            TX_VALUE_COST,
+            PROOF_CLAIM_LENGTH, TX_VALUE_COST,
         },
+        ssz::{self, ContainerDecoder, Ssz, OFFSET_LENGTH, UNION_SELECTOR},
         validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
         TransactionFees,
     },
     Decodable2718, Encodable2718, Typed2718,
 };
-use alloy_primitives::{
-    keccak256, Address, Bytes, ChainId, Keccak256, Sealable, TxKind, B256, U256,
-};
-use alloy_rlp::{BufMut, Decodable, Encodable, Header};
+use alloy_primitives::{keccak256, Address, Bytes, ChainId, Sealable, TxKind, B256, U256};
+use alloy_rlp::{BufMut, Header};
 
 use crate::{transaction::delegate_transaction, Transaction};
 
@@ -55,6 +54,20 @@ pub enum TxEip8141ValidationError {
     /// A proof frame is malformed or follows an ordinary frame.
     #[error("invalid EIP-8141 proof prefix: {0}")]
     Proof(#[source] Eip8141Error),
+    /// The number of proofs differs from the number of proof frames.
+    #[error("expected {expected} proofs, got {got}")]
+    ProofCount {
+        /// Number of proof frames.
+        expected: usize,
+        /// Number of proofs.
+        got: usize,
+    },
+    /// A proof's length differs from the length its frame commits to.
+    #[error("proof {index} differs from the length its frame commits to")]
+    ProofLength {
+        /// Index of the proof and its frame.
+        index: usize,
+    },
     /// A frame sets reserved flags.
     #[error("frame {index} has reserved flags: {flags}")]
     ReservedFlags {
@@ -103,83 +116,32 @@ pub enum TxEip8141ValidationError {
 
 static EMPTY_INPUT: Bytes = Bytes::new();
 
-struct SigningFrame<'a>(&'a Frame);
+// Byte length of the fixed-size part of a `BasicFrameTransactionPayload`.
+const PAYLOAD_FIXED_LENGTH: usize = 32
+    + OFFSET_LENGTH
+    + 8
+    + Address::len_bytes()
+    + OFFSET_LENGTH
+    + TransactionFees::SSZ_LENGTH
+    + OFFSET_LENGTH;
 
-impl SigningFrame<'_> {
-    fn data_length(&self) -> usize {
-        let frame = self.0;
-        if frame.mode != FrameMode::Proof {
-            return frame.data.length();
-        }
-        let (claim, proof) = frame.data.split_at(frame.data.len().min(64));
-        let payload_length = claim.length() + proof.len().length();
-        Header { list: true, payload_length }.length_with_payload()
-    }
+// Byte length of the fixed-size part of a `Transaction`: the payload and proofs offsets.
+const TX_FIXED_LENGTH: usize = 2 * OFFSET_LENGTH;
 
-    fn payload_length(&self) -> usize {
-        let frame = self.0;
-        frame.mode.length()
-            + frame.flags.length()
-            + frame.target.length()
-            + frame.limits.length()
-            + frame.value.length()
-            + self.data_length()
-    }
-}
-
-impl Encodable for SigningFrame<'_> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let frame = self.0;
-        Header { list: true, payload_length: self.payload_length() }.encode(out);
-        frame.mode.encode(out);
-        frame.flags.encode(out);
-        frame.target.encode(out);
-        frame.limits.encode(out);
-        frame.value.encode(out);
-        if frame.mode != FrameMode::Proof {
-            frame.data.encode(out);
-            return;
-        }
-        // Structural validation rejects a short claim; hashing malformed input must not panic.
-        let (claim, proof) = frame.data.split_at(frame.data.len().min(64));
-        let payload_length = claim.length() + proof.len().length();
-        Header { list: true, payload_length }.encode(out);
-        claim.encode(out);
-        proof.len().encode(out);
-    }
-
-    fn length(&self) -> usize {
-        Header { list: true, payload_length: self.payload_length() }.length_with_payload()
-    }
-}
-
-struct SigningFrames<'a>(&'a [Frame]);
-
-impl Encodable for SigningFrames<'_> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_length = self.0.iter().map(|frame| SigningFrame(frame).length()).sum();
-        Header { list: true, payload_length }.encode(out);
-        for frame in self.0 {
-            SigningFrame(frame).encode(out);
-        }
-    }
-
-    fn length(&self) -> usize {
-        let payload_length = self.0.iter().map(|frame| SigningFrame(frame).length()).sum();
-        Header { list: true, payload_length }.length_with_payload()
-    }
-}
+// Byte length of the signing preimage: the payload root and the signing domain.
+const SIGNING_PREIMAGE_LENGTH: usize = 64;
 
 #[cfg(any(test, feature = "arbitrary"))]
 const fn arbitrary_nonce_keys(
     _u: &mut arbitrary::Unstructured<'_>,
-) -> arbitrary::Result<Option<Vec<U256>>> {
-    Ok(None)
+) -> arbitrary::Result<Vec<U256>> {
+    Ok(Vec::new())
 }
 
 #[cfg(any(test, feature = "arbitrary"))]
 fn arbitrary_frames(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Vec<Frame>> {
     let mut frames = u.arbitrary::<Vec<Frame>>()?;
+    frames.truncate(MAX_FRAMES);
     // Generate representable execution, state, and combined budgets for wire roundtrips.
     // Explicit malformed-budget tests construct overflowing transactions separately.
     let limit = u64::MAX / (2 * frames.len().max(1) as u64);
@@ -190,7 +152,17 @@ fn arbitrary_frames(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Ve
     Ok(frames)
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+fn arbitrary_proofs(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Vec<Bytes>> {
+    let mut proofs = u.arbitrary::<Vec<Bytes>>()?;
+    proofs.truncate(MAX_FRAMES);
+    Ok(proofs)
+}
+
 /// An EIP-8141 frame transaction.
+///
+/// Spec: the payload <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L105-L112> and its proofs <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L119-L121>, from the draft
+/// [ethereum/EIPs#12845](https://github.com/ethereum/EIPs/pull/12845) at `f3d69cf`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "borsh", derive(borsh::BorshSerialize, borsh::BorshDeserialize))]
@@ -200,9 +172,9 @@ pub struct TxEip8141 {
     pub chain_id: ChainId,
     /// Shared sequence number, or the legacy sender nonce before EIP-8250.
     pub nonce: u64,
-    /// Reserved nonce keys, which must be empty. `None` encodes the canonical empty list.
+    /// Reserved nonce keys, which must be empty, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L194>.
     #[cfg_attr(any(test, feature = "arbitrary"), arbitrary(with = arbitrary_nonce_keys))]
-    pub nonce_keys: Option<Vec<U256>>,
+    pub nonce_keys: Vec<U256>,
     /// Intended transaction sender.
     pub sender: Address,
     /// Ordered frames to execute.
@@ -212,6 +184,9 @@ pub struct TxEip8141 {
     pub fees: TransactionFees,
     /// Blob versioned hashes.
     pub blob_versioned_hashes: Vec<B256>,
+    /// Proofs of the leading proof frames, one per frame and in frame order, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L144>.
+    #[cfg_attr(any(test, feature = "arbitrary"), arbitrary(with = arbitrary_proofs))]
+    pub proofs: Vec<Bytes>,
 }
 
 #[cfg(feature = "serde")]
@@ -244,14 +219,15 @@ impl serde::Serialize for TxEip8141 {
             chain_id: ChainId,
             #[serde(with = "alloy_serde::quantity")]
             nonce: u64,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            nonce_keys: Option<Vec<U256>>,
+            #[serde(skip_serializing_if = "<[U256]>::is_empty")]
+            nonce_keys: &'a [U256],
             #[serde(rename = "from")]
             sender: Address,
             frames: Vec<Frame<'a>>,
             max_priority_fee_per_gas: U256,
             max_fee: U256,
             blob_versioned_hashes: &'a [B256],
+            proofs: &'a [Bytes],
         }
 
         #[derive(serde::Serialize)]
@@ -261,22 +237,24 @@ impl serde::Serialize for TxEip8141 {
             chain_id: ChainId,
             #[serde(with = "alloy_serde::quantity")]
             nonce: u64,
-            nonce_keys: Option<Vec<U256>>,
+            nonce_keys: &'a [U256],
             sender: Address,
             frames: &'a [alloy_eips::eip8141::Frame],
             fees: &'a TransactionFees,
             blob_versioned_hashes: &'a [B256],
+            proofs: &'a [Bytes],
         }
 
         if !serializer.is_human_readable() {
             return Legacy {
                 chain_id: self.chain_id,
                 nonce: self.nonce,
-                nonce_keys: self.nonce_keys.clone(),
+                nonce_keys: &self.nonce_keys,
                 sender: self.sender,
                 frames: &self.frames,
                 fees: &self.fees,
                 blob_versioned_hashes: &self.blob_versioned_hashes,
+                proofs: &self.proofs,
             }
             .serialize(serializer);
         }
@@ -298,12 +276,13 @@ impl serde::Serialize for TxEip8141 {
         Transaction {
             chain_id: self.chain_id,
             nonce: self.nonce,
-            nonce_keys: self.nonce_keys.clone(),
+            nonce_keys: &self.nonce_keys,
             sender: self.sender,
             frames,
             max_priority_fee_per_gas: self.fees.max_priority_fee_per_gas,
             max_fee: self.fees.max_fee,
             blob_versioned_hashes: &self.blob_versioned_hashes,
+            proofs: &self.proofs,
         }
         .serialize(serializer)
     }
@@ -323,26 +302,27 @@ impl<'de> serde::Deserialize<'de> for TxEip8141 {
             #[serde(with = "alloy_serde::quantity")]
             nonce: u64,
             #[serde(default)]
-            nonce_keys: Option<Vec<U256>>,
+            nonce_keys: Vec<U256>,
             sender: Address,
             frames: Vec<Frame>,
             fees: TransactionFees,
             blob_versioned_hashes: Vec<B256>,
+            #[serde(default)]
+            proofs: Vec<Bytes>,
         }
 
         /// Maps the flattened RPC frame and fee fields onto the consensus field layout.
         ///
-        /// Discriminants, quantities, and optional addresses already deserialize from their RPC
-        /// encodings, including `null` signers and targets.
+        /// Discriminants and quantities already deserialize from their RPC encodings. A missing or
+        /// `null` target becomes the zero address, which resolves to the sender.
         fn normalize_rpc(value: &mut serde_json::Value) -> Result<(), &'static str> {
             let object = value.as_object_mut().ok_or("expected EIP-8141 transaction object")?;
             if let Some(frames) = object.get_mut("frames").and_then(serde_json::Value::as_array_mut)
             {
                 for frame in frames {
                     let frame = frame.as_object_mut().ok_or("expected EIP-8141 frame object")?;
-                    if frame.get("target").is_none() {
-                        let target = serde_json::Value::Null;
-                        frame.insert("target".to_owned(), target);
+                    if frame.get("target").is_none_or(serde_json::Value::is_null) {
+                        frame.insert("target".to_owned(), Address::ZERO.to_string().into());
                     }
                     if frame.get("limits").is_none() {
                         let execution = frame
@@ -387,6 +367,7 @@ impl<'de> serde::Deserialize<'de> for TxEip8141 {
                 frames: tx.frames,
                 fees: tx.fees,
                 blob_versioned_hashes: tx.blob_versioned_hashes,
+                proofs: tx.proofs,
             });
         }
 
@@ -401,14 +382,16 @@ impl<'de> serde::Deserialize<'de> for TxEip8141 {
             frames: tx.frames,
             fees: tx.fees,
             blob_versioned_hashes: tx.blob_versioned_hashes,
+            proofs: tx.proofs,
         })
     }
 }
 
 /// An EIP-8141 frame transaction paired with its EIP-7594 blob sidecar.
 ///
-/// The sidecar is network data and is excluded from the transaction hash. It is encoded after the
-/// canonical frame transaction payload when the transaction is propagated over the network.
+/// The sidecar is network data and is excluded from the transaction hash. The network encoding is
+/// an RLP list of the SSZ transaction as a byte string, followed by the sidecar fields, see
+/// <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L1272-L1278>.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TxEip8141WithSidecar<T> {
@@ -488,62 +471,44 @@ impl<T> IsTyped2718 for TxEip8141Variant<T> {
     }
 }
 
-impl<T: Encodable7594> Encodable for TxEip8141Variant<T> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        match self {
-            Self::TxEip8141(tx) => tx.encode(out),
-            Self::TxEip8141WithSidecar(tx) => tx.encode(out),
-        }
-    }
-
-    fn length(&self) -> usize {
-        match self {
-            Self::TxEip8141(tx) => tx.length(),
-            Self::TxEip8141WithSidecar(tx) => tx.length(),
-        }
-    }
-}
-
 impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
     fn encode_2718_len(&self) -> usize {
-        self.length() + 1
+        match self {
+            Self::TxEip8141(tx) => tx.encode_2718_len(),
+            Self::TxEip8141WithSidecar(tx) => tx.encode_2718_len(),
+        }
     }
 
     fn encode_2718(&self, out: &mut dyn BufMut) {
-        out.put_u8(FRAME_TX_TYPE);
-        self.encode(out);
+        match self {
+            Self::TxEip8141(tx) => tx.encode_2718(out),
+            Self::TxEip8141WithSidecar(tx) => tx.encode_2718(out),
+        }
     }
 
     fn trie_hash(&self) -> B256 {
         self.tx().trie_hash()
     }
-}
 
-impl<T: Decodable7594> Decodable for TxEip8141Variant<T> {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        // Inspect only this list's payload. A nested first list distinguishes sidecars from chain
-        // IDs.
-        let mut remaining = *buf;
-        let fields = Header::decode_bytes(&mut remaining, true)?;
-        if fields.first().is_some_and(|byte| *byte >= 0xc0) {
-            return TxEip8141WithSidecar::decode(buf).map(Self::TxEip8141WithSidecar);
-        }
-        let tx = TxEip8141::decode(buf)?;
-        if !tx.blob_versioned_hashes.is_empty() {
-            return Err(alloy_rlp::Error::Custom(
-                "pooled frame transaction requires a blob sidecar",
-            ));
-        }
-        Ok(Self::TxEip8141(tx))
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.tx().encode_trie_value(out);
     }
 }
 
 impl<T: Decodable7594> Decodable2718 for TxEip8141Variant<T> {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
-        if ty != FRAME_TX_TYPE {
-            return Err(Eip2718Error::UnexpectedType(ty));
+        // A wrapper starts with an RLP list header, an SSZ transaction with its first offset.
+        if buf.first().is_some_and(|byte| *byte >= 0xc0) {
+            return TxEip8141WithSidecar::typed_decode(ty, buf).map(Self::TxEip8141WithSidecar);
         }
-        Self::decode(buf).map_err(Into::into)
+        let tx = TxEip8141::typed_decode(ty, buf)?;
+        if !tx.blob_versioned_hashes.is_empty() {
+            return Err(alloy_rlp::Error::Custom(
+                "pooled frame transaction requires a blob sidecar",
+            )
+            .into());
+        }
+        Ok(Self::TxEip8141(tx))
     }
 
     fn fallback_decode(_buf: &mut &[u8]) -> Eip2718Result<Self> {
@@ -646,21 +611,6 @@ impl<T> IsTyped2718 for CachedFrameTransaction<T> {
     }
 }
 
-impl<T: Encodable7594> Encodable for CachedFrameTransaction<T> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.inner.encode(out);
-    }
-    fn length(&self) -> usize {
-        self.inner.length()
-    }
-}
-
-impl<T: Decodable7594> Decodable for CachedFrameTransaction<T> {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        TxEip8141Variant::decode(buf).map(Self::new)
-    }
-}
-
 impl<T: Encodable7594 + Send + Sync> Encodable2718 for CachedFrameTransaction<T> {
     fn encode_2718_len(&self) -> usize {
         self.inner.encode_2718_len()
@@ -671,6 +621,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for CachedFrameTransaction<T>
 
     fn trie_hash(&self) -> B256 {
         self.inner.trie_hash()
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.inner.encode_trie_value(out);
     }
 }
 
@@ -831,44 +785,33 @@ impl<T> Typed2718 for TxEip8141WithSidecar<T> {
     }
 }
 
-impl<T: Encodable7594> Encodable for TxEip8141WithSidecar<T> {
-    fn encode(&self, out: &mut dyn BufMut) {
-        let payload_length = self.tx.rlp_encoded_length() + self.sidecar.encode_7594_len();
-        Header { list: true, payload_length }.encode(out);
-        self.tx.rlp_encode(out);
-        self.sidecar.encode_7594(out);
-    }
-
-    fn length(&self) -> usize {
-        let payload_length = self.tx.rlp_encoded_length() + self.sidecar.encode_7594_len();
-        Header { list: true, payload_length }.length_with_payload()
+impl<T: Encodable7594> TxEip8141WithSidecar<T> {
+    // Returns the header of the RLP list holding the transaction bytes and the sidecar fields.
+    fn rlp_header(&self) -> Header {
+        let tx = Header { list: false, payload_length: self.tx.ssz_len() }.length_with_payload();
+        Header { list: true, payload_length: tx + self.sidecar.encode_7594_len() }
     }
 }
 
 impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
     fn encode_2718_len(&self) -> usize {
-        self.length() + 1
+        1 + self.rlp_header().length_with_payload()
     }
 
     fn encode_2718(&self, out: &mut dyn BufMut) {
         out.put_u8(FRAME_TX_TYPE);
-        self.encode(out);
+        self.rlp_header().encode(out);
+        Header { list: false, payload_length: self.tx.ssz_len() }.encode(out);
+        self.tx.ssz_encode(out);
+        self.sidecar.encode_7594(out);
     }
 
     fn trie_hash(&self) -> B256 {
         self.tx.trie_hash()
     }
-}
 
-impl<T: Decodable7594> Decodable for TxEip8141WithSidecar<T> {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut fields = Header::decode_bytes(buf, true)?;
-        let tx = TxEip8141::decode(&mut fields)?;
-        let sidecar = T::decode_7594(&mut fields)?;
-        if !fields.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-        Ok(Self { tx, sidecar })
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.tx.encode_trie_value(out);
     }
 }
 
@@ -877,7 +820,14 @@ impl<T: Decodable7594> Decodable2718 for TxEip8141WithSidecar<T> {
         if ty != FRAME_TX_TYPE {
             return Err(Eip2718Error::UnexpectedType(ty));
         }
-        Self::decode(buf).map_err(Into::into)
+        let mut fields = Header::decode_bytes(buf, true)?;
+        let mut tx = Header::decode_bytes(&mut fields, false)?;
+        let tx = TxEip8141::typed_decode(ty, &mut tx)?;
+        let sidecar = T::decode_7594(&mut fields)?;
+        if !fields.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into());
+        }
+        Ok(Self { tx, sidecar })
     }
 
     fn fallback_decode(_buf: &mut &[u8]) -> Eip2718Result<Self> {
@@ -901,10 +851,11 @@ impl TxEip8141 {
         TxEip8141Ref {
             sender: self.sender,
             nonce: self.nonce,
-            nonce_keys: self.nonce_keys.as_deref(),
+            nonce_keys: &self.nonce_keys,
             frames: &self.frames,
             fees: &self.fees,
             blob_versioned_hashes: &self.blob_versioned_hashes,
+            proofs: Some(&self.proofs),
         }
     }
 
@@ -929,154 +880,96 @@ impl TxEip8141 {
         limits.execution.saturating_add(limits.state)
     }
 
-    /// Outputs the length of the transaction's fields, without an RLP header.
-    #[doc(hidden)]
-    pub fn rlp_encoded_fields_length(&self) -> usize {
-        self.chain_id.length()
-            + self.nonce_keys.as_ref().map_or(1, Encodable::length)
-            + self.nonce.length()
-            + self.sender.length()
-            + self.frames.length()
-            + self.fees.length()
-            + self.blob_versioned_hashes.length()
-    }
-
-    /// Encodes only the transaction fields into the desired buffer, without an RLP header.
-    pub fn rlp_encode_fields(&self, out: &mut dyn BufMut) {
-        self.chain_id.encode(out);
-        alloy_rlp::encode_list(self.nonce_keys.as_deref().unwrap_or_default(), out);
-        self.nonce.encode(out);
-        self.sender.encode(out);
-        self.frames.encode(out);
-        self.fees.encode(out);
-        self.blob_versioned_hashes.encode(out);
-    }
-
-    /// Decodes the fields of the transaction from RLP bytes.
-    ///
-    /// This structural decoder does not enforce the frame count or aggregate frame gas limits.
-    /// Network decoding through [`Decodable`] additionally bounds the frame count while decoding
-    /// and validates gas limits before returning a transaction.
-    pub fn rlp_decode_fields(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        Self::rlp_decode_fields_inner(buf, false)
-    }
-
-    fn rlp_decode_fields_inner(buf: &mut &[u8], bounded_frames: bool) -> alloy_rlp::Result<Self> {
-        let chain_id = Decodable::decode(buf)?;
-        let keys = Header::decode_bytes(buf, true)?;
-        if !keys.is_empty() {
-            return Err(alloy_rlp::Error::Custom("nonce keys must be empty"));
-        }
-        let nonce_keys = None;
-        let nonce = u64::decode(buf)?;
-        let sender = Decodable::decode(buf)?;
-        let frames = if bounded_frames {
-            let mut frame_bytes = Header::decode_bytes(buf, true)?;
-            let mut frames = Vec::new();
-            while !frame_bytes.is_empty() {
-                if frames.len() == MAX_FRAMES {
-                    return Err(alloy_rlp::Error::Custom("too many EIP-8141 frames"));
-                }
-                frames.push(Decodable::decode(&mut frame_bytes)?);
-            }
-            frames
-        } else {
-            Decodable::decode(buf)?
-        };
-        let tx = Self {
-            chain_id,
-            nonce_keys,
-            nonce,
-            sender,
-            frames,
-            fees: Decodable::decode(buf)?,
-            blob_versioned_hashes: Decodable::decode(buf)?,
-        };
-        Ok(tx)
-    }
-
-    /// Creates the RLP list header for the transaction payload.
-    pub fn rlp_header(&self) -> Header {
-        Header { list: true, payload_length: self.rlp_encoded_fields_length() }
-    }
-
-    /// Returns the transaction length when RLP encoded.
-    pub fn rlp_encoded_length(&self) -> usize {
-        self.rlp_header().length_with_payload()
-    }
-
-    /// RLP encodes the transaction payload.
-    pub fn rlp_encode(&self, out: &mut dyn BufMut) {
-        self.rlp_header().encode(out);
-        self.rlp_encode_fields(out);
-    }
-
     /// Returns the EIP-2718 encoded transaction length.
     pub fn eip2718_encoded_length(&self) -> usize {
-        self.rlp_encoded_length() + 1
+        1 + self.ssz_len()
     }
 
-    /// EIP-2718 encodes the transaction.
+    /// EIP-2718 encodes the transaction: the type, then the SSZ `Transaction`.
     pub fn eip2718_encode(&self, out: &mut dyn BufMut) {
-        out.put_u8(Self::tx_type());
-        self.rlp_encode(out);
+        out.put_u8(FRAME_TX_TYPE);
+        self.ssz_encode(out);
     }
 
-    /// Encodes the transaction for EIP-8141 signature hashing.
+    /// Writes the signing preimage: the payload root, then the EIP-8141 signing domain.
     ///
-    /// Proof bytes are replaced by their length.
+    /// The [signature hash](Self::signature_hash) is the SHA-256 hash of the preimage.
     pub fn encode_for_signing(&self, out: &mut dyn BufMut) {
-        out.put_u8(Self::tx_type());
-        let frames = SigningFrames(&self.frames);
-        let payload_length = self.signing_payload_length();
-        Header { list: true, payload_length }.encode(out);
-        self.chain_id.encode(out);
-        alloy_rlp::encode_list(self.nonce_keys.as_deref().unwrap_or_default(), out);
-        self.nonce.encode(out);
-        self.sender.encode(out);
-        frames.encode(out);
-        self.fees.encode(out);
-        self.blob_versioned_hashes.encode(out);
+        out.put_slice(self.payload_root().as_slice());
+        out.put_slice(&DOMAIN_FRAME_TX);
+        out.put_bytes(0, B256::len_bytes() - DOMAIN_FRAME_TX.len());
     }
 
-    /// Returns the length of the EIP-8141 signature payload.
-    pub fn payload_len_for_signature(&self) -> usize {
-        1 + Header { list: true, payload_length: self.signing_payload_length() }
-            .length_with_payload()
+    /// Returns the length of the signing preimage.
+    pub const fn payload_len_for_signature(&self) -> usize {
+        SIGNING_PREIMAGE_LENGTH
     }
 
-    fn signing_payload_length(&self) -> usize {
-        let frames = SigningFrames(&self.frames);
-        self.chain_id.length()
-            + self.nonce_keys.as_ref().map_or(1, Encodable::length)
-            + self.nonce.length()
-            + self.sender.length()
-            + frames.length()
-            + self.fees.length()
-            + self.blob_versioned_hashes.length()
+    /// Returns the hash tree root of the payload, the transaction without its proofs.
+    pub fn payload_root(&self) -> B256 {
+        let nonce_keys: Vec<u8> =
+            self.nonce_keys.iter().flat_map(U256::to_le_bytes::<{ U256::BYTES }>).collect();
+        let blob_versioned_hashes: Vec<u8> =
+            self.blob_versioned_hashes.iter().flat_map(|hash| hash.0).collect();
+        ssz::union_root(ssz::progressive_container_root([
+            ssz::u256_root(U256::from(self.chain_id)),
+            ssz::chunk_list_root(&nonce_keys),
+            ssz::u64_root(self.nonce),
+            ssz::address_root(self.sender),
+            ssz::list_root(&self.frames),
+            self.fees.tree_root(),
+            ssz::chunk_list_root(&blob_versioned_hashes),
+        ]))
     }
 
-    /// Calculates the canonical EIP-8141 signature hash.
+    /// Calculates the EIP-8141 signature hash, which covers the payload but not the proofs.
+    ///
+    /// Spec: <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L382-L391>.
     pub fn signature_hash(&self) -> B256 {
-        let mut buf = Vec::with_capacity(self.payload_len_for_signature());
-        self.encode_for_signing(&mut buf);
-        keccak256(buf)
+        ssz::signing_hash(self.payload_root())
     }
 
-    /// Calculates the transaction hash.
+    /// Calculates the transaction hash, the hash of the type and the hash tree root.
+    ///
+    /// Spec: <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L393-L404>.
     pub fn tx_hash(&self) -> B256 {
-        let mut witness = Keccak256::new();
-        for frame in self.frames.iter().filter(|frame| frame.mode == FrameMode::Proof) {
-            witness.update(keccak256(frame.data.get(64..).unwrap_or_default()));
+        keccak256(self.trie_value())
+    }
+
+    // Returns the value committed to in the transactions trie: the type and the hash tree root.
+    fn trie_value(&self) -> [u8; 1 + B256::len_bytes()] {
+        let mut value = [FRAME_TX_TYPE; 1 + B256::len_bytes()];
+        value[1..].copy_from_slice(self.tree_root().as_slice());
+        value
+    }
+
+    // Returns the length of the SSZ `TransactionPayload`, its union selector included.
+    fn payload_len(&self) -> usize {
+        1 + PAYLOAD_FIXED_LENGTH
+            + self.nonce_keys.len() * U256::BYTES
+            + ssz::list_len(&self.frames)
+            + self.blob_versioned_hashes.len() * B256::len_bytes()
+    }
+
+    // Writes the SSZ `TransactionPayload`.
+    fn encode_payload(&self, out: &mut dyn BufMut) {
+        let nonce_keys_end = PAYLOAD_FIXED_LENGTH + self.nonce_keys.len() * U256::BYTES;
+        let frames_end = nonce_keys_end + ssz::list_len(&self.frames);
+        out.put_u8(UNION_SELECTOR);
+        out.put_slice(&U256::from(self.chain_id).to_le_bytes::<{ U256::BYTES }>());
+        ssz::put_offset(PAYLOAD_FIXED_LENGTH, out);
+        out.put_u64_le(self.nonce);
+        out.put_slice(self.sender.as_slice());
+        ssz::put_offset(nonce_keys_end, out);
+        self.fees.ssz_encode(out);
+        ssz::put_offset(frames_end, out);
+        for key in &self.nonce_keys {
+            out.put_slice(&key.to_le_bytes::<{ U256::BYTES }>());
         }
-        // One type byte and the RLP list of two 32-byte hashes.
-        let mut preimage = [0u8; 69];
-        preimage[0] = FRAME_TX_TYPE;
-        alloy_rlp::encode_list::<_, B256>(
-            &[self.signature_hash(), witness.finalize()],
-            &mut &mut preimage[1..],
-        );
-        keccak256(preimage)
+        ssz::encode_list(&self.frames, out);
+        for hash in &self.blob_versioned_hashes {
+            out.put_slice(hash.as_slice());
+        }
     }
 
     /// Returns the first sender frame, if present.
@@ -1087,7 +980,7 @@ impl TxEip8141 {
     /// Resolves a frame target against this transaction.
     ///
     /// An empty frame target resolves to the transaction sender.
-    pub const fn resolve_frame_target(&self, frame: &Frame) -> Address {
+    pub fn resolve_frame_target(&self, frame: &Frame) -> Address {
         frame.resolved_target(self.sender)
     }
 
@@ -1155,10 +1048,12 @@ impl TxEip8141 {
     #[inline]
     pub fn size(&self) -> usize {
         size_of::<Self>()
-            + self.nonce_keys.as_ref().map_or(0, |keys| keys.capacity() * size_of::<U256>())
+            + self.nonce_keys.capacity() * size_of::<U256>()
             + self.frames.capacity() * size_of::<Frame>()
             + self.blob_versioned_hashes.capacity() * size_of::<B256>()
+            + self.proofs.capacity() * size_of::<Bytes>()
             + self.frames.iter().map(|frame| frame.data.len()).sum::<usize>()
+            + self.proofs.iter().map(|proof| proof.len()).sum::<usize>()
     }
 }
 
@@ -1170,13 +1065,15 @@ pub struct TxEip8141Ref<'a> {
     /// Shared nonce sequence.
     pub nonce: u64,
     /// Reserved nonce keys, which must be empty.
-    pub nonce_keys: Option<&'a [U256]>,
+    pub nonce_keys: &'a [U256],
     /// Frame list.
     pub frames: &'a [Frame],
     /// Fee parameters.
     pub fees: &'a TransactionFees,
     /// Blob hashes.
     pub blob_versioned_hashes: &'a [B256],
+    /// Proofs of the leading proof frames, or `None` for an unsigned transaction.
+    pub proofs: Option<&'a [Bytes]>,
 }
 
 impl TxEip8141Ref<'_> {
@@ -1185,7 +1082,7 @@ impl TxEip8141Ref<'_> {
     /// Cryptographic proof validity is checked by the selected verifier. This method only rejects
     /// malformed transactions that must not reach signing, pooling, or execution.
     pub fn validate(&self) -> Result<(), TxEip8141ValidationError> {
-        if self.nonce_keys.is_some_and(|keys| !keys.is_empty()) {
+        if !self.nonce_keys.is_empty() {
             return Err(TxEip8141ValidationError::NonceKeys("nonce keys must be empty"));
         }
         validate_frame_count(self.frames.len())?;
@@ -1193,7 +1090,11 @@ impl TxEip8141Ref<'_> {
             return Err(TxEip8141ValidationError::ExhaustedLegacyNonce);
         }
         validate_blobs(self.blob_versioned_hashes)?;
-        validate_proof_prefix(self.frames).map_err(TxEip8141ValidationError::Proof)?;
+        let proof_frames =
+            validate_proof_prefix(self.frames).map_err(TxEip8141ValidationError::Proof)?;
+        if let Some(proofs) = self.proofs {
+            validate_proofs(&self.frames[..proof_frames], proofs)?;
+        }
         validate_frames(self.frames, self.sender)?;
         validate_execution_gas(
             self.calculate_execution_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST)
@@ -1233,27 +1134,32 @@ impl TxEip8141Ref<'_> {
 
     /// Returns the EIP-7623 token count of the frame transaction's charged byte fields.
     ///
-    /// Frame data is charged. Proof bytes always count as four tokens each;
-    /// other bytes count as one token when zero and four otherwise. RLP headers are excluded.
+    /// A proof frame's claim is charged as calldata and its proof as four tokens per byte, a price
+    /// that depends only on the proof length the signature hash commits to, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L591-L597>.
     pub fn frame_calldata_tokens(&self) -> u64 {
-        let frame_tokens = self.frames.iter().fold(0u64, |acc, frame| {
+        self.frames.iter().fold(0u64, |acc, frame| {
             let tokens = if frame.mode == FrameMode::Proof {
-                let split = frame.data.len().min(64);
-                tokens_in_calldata(&frame.data[..split])
-                    .saturating_add(((frame.data.len() - split) as u64).saturating_mul(4))
+                let claim = &frame.data[..frame.data.len().min(PROOF_CLAIM_LENGTH)];
+                tokens_in_calldata(claim)
+                    .saturating_add(committed_proof_len(frame).saturating_mul(4))
             } else {
                 tokens_in_calldata(&frame.data)
             };
             acc.saturating_add(tokens)
-        });
-        frame_tokens
+        })
     }
 
     /// Returns the byte length of the frame transaction's charged byte fields.
     pub fn frame_calldata_len(&self) -> u64 {
-        let frame_data_len =
-            self.frames.iter().fold(0u64, |acc, frame| acc.saturating_add(frame.data.len() as u64));
-        frame_data_len
+        self.frames.iter().fold(0u64, |acc, frame| {
+            let len = if frame.mode == FrameMode::Proof {
+                let claim_len = frame.data.len().min(PROOF_CLAIM_LENGTH) as u64;
+                claim_len.saturating_add(committed_proof_len(frame))
+            } else {
+                frame.data.len() as u64
+            };
+            acc.saturating_add(len)
+        })
     }
 
     /// Calculates the execution gas portion with the provided calldata token gas cost.
@@ -1279,11 +1185,13 @@ impl TxEip8141Ref<'_> {
     }
 
     /// Calculates the calldata floor gas for this frame transaction.
+    ///
+    /// Prices every encoded frame byte, counting a proof frame's proof beside it, see
+    /// <https://github.com/ethereum/EIPs/blob/4ac9c0fd0/EIPS/eip-8141.md#L557-L559>.
     pub fn calculate_calldata_floor(&self) -> u64 {
-        let content_bytes = self
-            .frames
-            .iter()
-            .fold(0u64, |bytes, frame| bytes.saturating_add(frame.length() as u64));
+        let content_bytes = self.frames.iter().fold(0u64, |bytes, frame| {
+            bytes.saturating_add(frame.ssz_len() as u64).saturating_add(committed_proof_len(frame))
+        });
         FRAME_TX_INTRINSIC_COST
             .saturating_add(content_bytes.saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE))
     }
@@ -1315,6 +1223,14 @@ impl Encodable2718 for TxEip8141 {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.eip2718_encode(out);
     }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx_hash()
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        out.put_slice(&self.trie_value());
+    }
 }
 
 impl Decodable2718 for TxEip8141 {
@@ -1322,12 +1238,69 @@ impl Decodable2718 for TxEip8141 {
         if ty != Self::tx_type() {
             return Err(Eip2718Error::UnexpectedType(ty));
         }
+        // The SSZ transaction spans the rest of the input, which callers bound to one envelope.
+        let tx = Self::ssz_decode(buf).map_err(ssz_error)?;
+        *buf = &[];
 
-        Self::decode(buf).map_err(Into::into)
+        // Reject malformed budgets before gas-limit derivation can saturate and trigger
+        // an unrelated block-capacity error.
+        validate_frame_gas_limits(&tx.frames).map_err(alloy_rlp::Error::Custom)?;
+        Ok(tx)
     }
 
     fn fallback_decode(_buf: &mut &[u8]) -> Eip2718Result<Self> {
         Err(Eip2718Error::UnexpectedType(Self::tx_type()))
+    }
+}
+
+// Spec: <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L119-L126>, with the canonical encoding required by <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L192>.
+impl Ssz for TxEip8141 {
+    fn ssz_len(&self) -> usize {
+        TX_FIXED_LENGTH + self.payload_len() + ssz::list_len(&self.proofs)
+    }
+
+    fn ssz_encode(&self, out: &mut dyn BufMut) {
+        ssz::put_offset(TX_FIXED_LENGTH, out);
+        ssz::put_offset(TX_FIXED_LENGTH + self.payload_len(), out);
+        self.encode_payload(out);
+        ssz::encode_list(&self.proofs, out);
+    }
+
+    fn ssz_decode(bytes: &[u8]) -> Result<Self, Eip8141Error> {
+        let mut decoder = ContainerDecoder::new(bytes);
+        decoder.offset()?;
+        decoder.offset()?;
+        let [payload, proofs] = decoder.finish()?;
+
+        let mut decoder = ContainerDecoder::new(ssz::decode_union(payload)?);
+        let chain_id = u64::try_from(decoder.u256()?)
+            .map_err(|_| Eip8141Error::InvalidSsz("chain ID exceeds 64 bits"))?;
+        decoder.offset()?;
+        let nonce = decoder.u64()?;
+        let sender = decoder.address()?;
+        decoder.offset()?;
+        let fees =
+            TransactionFees::ssz_decode(&decoder.fixed::<{ TransactionFees::SSZ_LENGTH }>()?)?;
+        decoder.offset()?;
+        let [nonce_keys, frames, blob_versioned_hashes] = decoder.finish()?;
+
+        Ok(Self {
+            chain_id,
+            nonce,
+            nonce_keys: ssz::decode_chunks(nonce_keys)?.map(U256::from_le_bytes).collect(),
+            sender,
+            frames: ssz::decode_list(frames, MAX_FRAMES)?,
+            fees,
+            blob_versioned_hashes: ssz::decode_chunks(blob_versioned_hashes)?
+                .map(B256::new)
+                .collect(),
+            proofs: ssz::decode_list(proofs, MAX_FRAMES)?,
+        })
+    }
+
+    /// The root of the `Transaction`, which covers the payload and the proofs.
+    fn tree_root(&self) -> B256 {
+        ssz::container_root([self.payload_root(), ssz::list_root(&self.proofs)])
     }
 }
 
@@ -1444,28 +1417,11 @@ impl Transaction for TxEip8141 {
     }
 }
 
-impl Encodable for TxEip8141 {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.rlp_encode(out);
-    }
-
-    fn length(&self) -> usize {
-        self.rlp_encoded_length()
-    }
-}
-
-impl Decodable for TxEip8141 {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut fields = Header::decode_bytes(buf, true)?;
-        let this = Self::rlp_decode_fields_inner(&mut fields, true)?;
-        if !fields.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-
-        // Reject malformed budgets before gas-limit derivation can saturate and trigger
-        // an unrelated block-capacity error.
-        validate_frame_gas_limits(&this.frames).map_err(alloy_rlp::Error::Custom)?;
-        Ok(this)
+// Maps an SSZ decoding error to the RLP error type of EIP-2718 decoding.
+pub(crate) const fn ssz_error(error: Eip8141Error) -> alloy_rlp::Error {
+    match error {
+        Eip8141Error::InvalidSsz(message) => alloy_rlp::Error::Custom(message),
+        _ => alloy_rlp::Error::Custom("invalid EIP-8141 field"),
     }
 }
 
@@ -1502,6 +1458,31 @@ fn validate_blobs(hashes: &[B256]) -> Result<(), TxEip8141ValidationError> {
     for (index, hash) in hashes.iter().enumerate() {
         if hash[0] != VERSIONED_HASH_VERSION_KZG {
             return Err(Error::BlobVersion { index, version: hash[0] });
+        }
+    }
+    Ok(())
+}
+
+// Returns the proof length a proof frame commits to, or zero for a malformed claim.
+fn committed_proof_len(frame: &Frame) -> u64 {
+    frame.proof().map_or(0, |claim| u64::from(claim.proof_len))
+}
+
+// Checks that each proof frame has a proof of the length it commits to, see <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L201> and
+// <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L219>.
+fn validate_proofs(
+    proof_frames: &[Frame],
+    proofs: &[Bytes],
+) -> Result<(), TxEip8141ValidationError> {
+    if proofs.len() != proof_frames.len() {
+        return Err(TxEip8141ValidationError::ProofCount {
+            expected: proof_frames.len(),
+            got: proofs.len(),
+        });
+    }
+    for (index, (frame, proof)) in proof_frames.iter().zip(proofs).enumerate() {
+        if frame.proof().is_none_or(|claim| u32::try_from(proof.len()) != Ok(claim.proof_len)) {
+            return Err(TxEip8141ValidationError::ProofLength { index });
         }
     }
     Ok(())
@@ -1597,9 +1578,9 @@ const fn validate_execution_gas(execution: u64) -> Result<(), TxEip8141Validatio
 /// Bincode-compatible [`TxEip8141`] serde implementation.
 #[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
 pub(super) mod serde_bincode_compat {
-    use alloc::{borrow::Cow, vec::Vec};
+    use alloc::borrow::Cow;
     use alloy_eips::eip8141::{Frame, TransactionFees};
-    use alloy_primitives::{Address, ChainId, B256, U256};
+    use alloy_primitives::{Address, Bytes, ChainId, B256, U256};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
 
@@ -1622,11 +1603,12 @@ pub(super) mod serde_bincode_compat {
     pub struct TxEip8141<'a> {
         chain_id: ChainId,
         nonce: u64,
-        nonce_keys: Option<Vec<U256>>,
+        nonce_keys: Cow<'a, [U256]>,
         sender: Address,
         frames: Cow<'a, [Frame]>,
         fees: TransactionFees,
         blob_versioned_hashes: Cow<'a, [B256]>,
+        proofs: Cow<'a, [Bytes]>,
     }
 
     impl<'a> From<&'a super::TxEip8141> for TxEip8141<'a> {
@@ -1634,11 +1616,12 @@ pub(super) mod serde_bincode_compat {
             Self {
                 chain_id: value.chain_id,
                 nonce: value.nonce,
-                nonce_keys: value.nonce_keys.clone(),
+                nonce_keys: Cow::Borrowed(value.nonce_keys.as_slice()),
                 sender: value.sender,
                 frames: Cow::Borrowed(value.frames.as_slice()),
                 fees: value.fees,
                 blob_versioned_hashes: Cow::Borrowed(value.blob_versioned_hashes.as_slice()),
+                proofs: Cow::Borrowed(value.proofs.as_slice()),
             }
         }
     }
@@ -1648,11 +1631,12 @@ pub(super) mod serde_bincode_compat {
             Self {
                 chain_id: value.chain_id,
                 nonce: value.nonce,
-                nonce_keys: value.nonce_keys,
+                nonce_keys: value.nonce_keys.into_owned(),
                 sender: value.sender,
                 frames: value.frames.into_owned(),
                 fees: value.fees,
                 blob_versioned_hashes: value.blob_versioned_hashes.into_owned(),
+                proofs: value.proofs.into_owned(),
             }
         }
     }
@@ -1714,8 +1698,8 @@ mod tests {
     use super::*;
     use crate::{EthereumTxEnvelope, TxEip4844};
     use alloy_eips::eip8141::{
-        constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER},
-        ApprovalScope, FrameAddress, FrameLimits, FrameMode, TransactionFees,
+        constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER, PROOF_DATA_LENGTH},
+        ApprovalScope, FrameLimits, FrameMode, TransactionFees,
     };
     use alloy_primitives::{Address, Bytes, U256};
 
@@ -1766,11 +1750,6 @@ mod tests {
                     .collect(),
                 ..Default::default()
             };
-            let encoded = alloy_rlp::encode(&tx);
-            assert_eq!(
-                TxEip8141::decode(&mut encoded.as_slice()),
-                Err(alloy_rlp::Error::Custom(reason))
-            );
             assert_eq!(tx.validate(), Err(TxEip8141ValidationError::FrameGasOverflow));
             let mut typed = Vec::new();
             tx.encode_2718(&mut typed);
@@ -1786,19 +1765,31 @@ mod tests {
             }],
             ..Default::default()
         };
-        let encoded = alloy_rlp::encode(&tx);
-        assert_eq!(TxEip8141::decode(&mut encoded.as_slice()), Ok(tx));
+        assert_eq!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap(), tx);
     }
 
     #[test]
     fn validates_protocol_signature_structure() {
         let mut tx = valid_tx();
-        let mut data = vec![0; 64];
+        let mut data = vec![0; PROOF_DATA_LENGTH];
         data[0] = 1;
+        data[PROOF_DATA_LENGTH - 1] = 2;
         tx.frames.insert(
             0,
-            Frame { mode: FrameMode::Proof, data: Bytes::from(data), ..Default::default() },
+            Frame {
+                mode: FrameMode::Proof,
+                target: Address::repeat_byte(0x22),
+                data: Bytes::from(data),
+                ..Default::default()
+            },
         );
+        assert_eq!(
+            tx.validate(),
+            Err(TxEip8141ValidationError::ProofCount { expected: 1, got: 0 })
+        );
+        tx.proofs.push(Bytes::from_static(&[7]));
+        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::ProofLength { index: 0 }));
+        tx.proofs[0] = Bytes::from_static(&[7, 7]);
         assert_eq!(tx.validate(), Ok(()));
         tx.frames.swap(0, 1);
         assert_eq!(
@@ -1822,10 +1813,10 @@ mod tests {
         let mut tx = valid_tx();
         tx.sender = Address::repeat_byte(0x11);
         tx.frames[0].flags = ApprovalScope::Execution.into();
-        tx.frames[0].target = Address::repeat_byte(0x22).into();
+        tx.frames[0].target = Address::repeat_byte(0x22);
         assert!(tx.validate().is_err());
 
-        tx.frames[0].target = tx.sender.into();
+        tx.frames[0].target = tx.sender;
         assert!(tx.validate().is_ok());
 
         tx.frames = vec![
@@ -1843,7 +1834,7 @@ mod tests {
     fn rejects_multiple_expiry_verifiers() {
         let expiry = Frame {
             mode: FrameMode::Verify,
-            target: EXPIRY_VERIFIER.into(),
+            target: EXPIRY_VERIFIER,
             data: Bytes::from(vec![0; EXPIRY_DATA_LENGTH]),
             ..Default::default()
         };
@@ -1857,12 +1848,12 @@ mod tests {
         let tx = TxEip8141 {
             chain_id: 1,
             nonce: 7,
-            nonce_keys: None,
+            nonce_keys: Vec::new(),
             sender: Address::from([0x11; 20]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: ApprovalScope::ExecutionAndPayment.into(),
-                target: FrameAddress::Empty,
+                target: Address::ZERO,
                 limits: FrameLimits { execution: 21_000, state: 0 },
                 value: U256::ZERO,
                 data: Bytes::new(),
@@ -1872,14 +1863,12 @@ mod tests {
                 max_fee: U256::from(10),
             },
             blob_versioned_hashes: Vec::new(),
+            proofs: Vec::new(),
         };
 
-        let mut buf = Vec::new();
-        tx.encode(&mut buf);
-        let decoded = TxEip8141::decode(&mut buf.as_ref()).unwrap();
-
-        assert_eq!(buf.len(), tx.length());
-        assert_eq!(decoded, tx);
+        let encoded = tx.encoded_2718();
+        assert_eq!(encoded.len(), tx.encode_2718_len());
+        assert_eq!(TxEip8141::decode_2718_exact(&encoded).unwrap(), tx);
     }
 
     #[cfg(feature = "serde")]
@@ -1888,12 +1877,12 @@ mod tests {
         let tx = TxEip8141 {
             chain_id: 1,
             nonce: 2,
-            nonce_keys: None,
+            nonce_keys: Vec::new(),
             sender: Address::repeat_byte(0x11),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: ApprovalScope::Execution.into(),
-                target: FrameAddress::Empty,
+                target: Address::ZERO,
                 limits: FrameLimits { execution: 21, state: 7 },
                 value: U256::from(9),
                 data: Bytes::from_static(&[0xaa]),
@@ -1903,6 +1892,7 @@ mod tests {
                 max_fee: U256::from(10),
             },
             blob_versioned_hashes: Vec::new(),
+            proofs: vec![Bytes::from_static(&[0xbb])],
         };
 
         let json = serde_json::to_value(&tx).unwrap();
@@ -1919,72 +1909,29 @@ mod tests {
         assert!(json.get("maxFeePerGas").is_none());
         assert!(json.get("fees").is_none());
         assert!(json.get("signatures").is_none());
+        assert_eq!(json["proofs"], serde_json::json!(["0xbb"]));
         assert_eq!(serde_json::from_value::<TxEip8141>(json).unwrap(), tx);
     }
 
     #[test]
-    fn proof_signing_payload_matches_independent_rlp_vector() {
-        let sender = Address::repeat_byte(0x11);
-        let mut data = sender.into_word().to_vec();
-        data.extend_from_slice(&[0; 32]);
-        data.extend_from_slice(&[7; 65]);
-        let tx = TxEip8141 {
-            chain_id: 1,
-            nonce: 7,
-            nonce_keys: None,
-            sender,
-            frames: vec![
-                Frame {
-                    mode: FrameMode::Proof,
-                    target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
-                    limits: alloy_eips::eip8141::FrameLimits { execution: 3100, state: 0 },
-                    data: data.into(),
-                    ..Default::default()
-                },
-                Frame {
-                    mode: FrameMode::Verify,
-                    flags: 3,
-                    limits: alloy_eips::eip8141::FrameLimits { execution: 10000, state: 0 },
-                    data: Bytes::from_static(&[0]),
-                    ..Default::default()
-                },
-            ],
-            fees: TransactionFees {
-                max_fee: U256::from(100000),
-                max_priority_fee_per_gas: U256::ONE,
-            },
-            ..Default::default()
-        };
-        let mut encoded = Vec::new();
-        tx.encode_for_signing(&mut encoded);
-        // Independently encoded seven-field envelope; proof data is [claim, length].
-        assert_eq!(
-            encoded,
-            alloy_primitives::hex!(
-                "06f89001c007941111111111111111111111111111111111111111f86ff86203809400000000000000000000000000000000000081a1c4820c1c8080f843b8400000000000000000000000001111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000000000000041ca010380c4822710808000c5830186a001c0"
-            )
-        );
-    }
-
-    #[test]
     fn signature_hash_elides_proof_bytes_and_binds_their_length() {
-        let mut data = vec![0x22; 96];
-        data[32..64].fill(0);
+        let mut data = vec![0; PROOF_DATA_LENGTH];
+        data[0] = 1;
+        data[PROOF_DATA_LENGTH - 1] = 32;
         let mut tx = TxEip8141 {
             frames: vec![Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() }],
+            proofs: vec![Bytes::from(vec![0x22; 32])],
             ..Default::default()
         };
         let first = tx.signature_hash();
         let first_tx = tx.tx_hash();
         let tokens = tx.frame_calldata_tokens();
-        let mut data = tx.frames[0].data.to_vec();
-        data[64..].fill(0);
-        tx.frames[0].data = data.into();
+        tx.proofs[0] = Bytes::from(vec![0; 32]);
         assert_eq!(first, tx.signature_hash());
         assert_ne!(first_tx, tx.tx_hash());
         assert_eq!(tokens, tx.frame_calldata_tokens());
         let mut data = tx.frames[0].data.to_vec();
-        data.push(0);
+        data[PROOF_DATA_LENGTH - 1] = 33;
         tx.frames[0].data = data.into();
         assert_ne!(first, tx.signature_hash());
     }
@@ -2024,6 +1971,9 @@ mod tests {
         let mut populated = empty.clone();
         populated.frames[0].data = Bytes::copy_from_slice(&[0x22; 128]);
         assert_eq!(populated.size() - empty.size(), 128);
+        let mut with_proof = empty.clone();
+        with_proof.proofs = vec![Bytes::copy_from_slice(&[0x22; 64])];
+        assert_eq!(with_proof.size() - empty.size(), size_of::<Bytes>() + 64);
     }
 
     #[test]
@@ -2033,14 +1983,10 @@ mod tests {
         let tx = TxEip8141 {
             sender,
             frames: vec![
-                Frame {
-                    mode: FrameMode::Default,
-                    target: FrameAddress::Empty,
-                    ..Default::default()
-                },
+                Frame { mode: FrameMode::Default, target: Address::ZERO, ..Default::default() },
                 Frame {
                     mode: FrameMode::Sender,
-                    target: target.into(),
+                    target,
                     data: Bytes::copy_from_slice(&[0xaa, 0xbb]),
                     ..Default::default()
                 },
@@ -2084,7 +2030,8 @@ mod tests {
         assert_eq!(tx.total_frame_state_gas_limit(), 7);
         assert_eq!(tx.frame_calldata_tokens(), calldata_tokens);
         assert_eq!(tx.frame_calldata_len(), calldata_len);
-        let floor = FRAME_TX_INTRINSIC_COST + 20 * FRAME_TX_FLOOR_GAS_PER_BYTE;
+        // Each frame encodes 75 fixed bytes and its data.
+        let floor = FRAME_TX_INTRINSIC_COST + (2 * 75 + 3) * FRAME_TX_FLOOR_GAS_PER_BYTE;
         let floor_with_state = floor + tx.total_frame_state_gas_limit();
         assert_eq!(tx.calculate_gas_limit(), expected.max(floor_with_state));
         assert_eq!(tx.gas_limit(), expected.max(floor_with_state));
@@ -2093,8 +2040,8 @@ mod tests {
 
     #[test]
     fn floor_prices_encoded_frames_and_excludes_blob_hashes() {
-        for length in [0, 1, 47, 48, 55, 56, 255, 256, 65_535, 65_536] {
-            for target in [FrameAddress::default(), Address::repeat_byte(0x44).into()] {
+        for length in [0, 1, 255, 256, 65_536] {
+            for target in [Address::ZERO, Address::repeat_byte(0x44)] {
                 for wide_fields in [false, true] {
                     let mut frame = Frame {
                         mode: FrameMode::Sender,
@@ -2107,14 +2054,9 @@ mod tests {
                         frame.limits = FrameLimits { execution: u64::MAX, state: u64::MAX };
                         frame.value = U256::MAX;
                     }
-                    let encoded_length = alloy_rlp::encode(&frame).len() as u64;
-                    if !wide_fields && target.is_empty() {
-                        if length == 47 {
-                            assert_eq!(encoded_length, 56);
-                        } else if length == 48 {
-                            assert_eq!(encoded_length, 58);
-                        }
-                    }
+                    // Selector, mode, flags, target, limits, value and data offset are fixed size.
+                    let encoded_length = frame.ssz_len() as u64;
+                    assert_eq!(encoded_length, 75 + length as u64);
                     let mut tx = TxEip8141 { frames: vec![frame], ..Default::default() };
                     let expected =
                         FRAME_TX_INTRINSIC_COST + encoded_length * FRAME_TX_FLOOR_GAS_PER_BYTE;
@@ -2132,7 +2074,7 @@ mod upstream_tests {
     use super::*;
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
-        eip8141::{FrameAddress, EXPIRY_VERIFIER},
+        eip8141::{constants::PROOF_DATA_LENGTH, EXPIRY_VERIFIER},
     };
 
     use alloy_primitives::hex;
@@ -2143,17 +2085,16 @@ mod upstream_tests {
         TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }
     }
 
-    #[test]
-    fn decoder_cannot_read_fields_outside_the_declared_list() {
-        let encoded = alloy_rlp::encode(valid_tx());
-        let mut fields = encoded.as_slice();
-        let header = Header::decode(&mut fields).unwrap();
-        let mut malformed = Vec::new();
-        Header { list: true, payload_length: header.payload_length - 1 }.encode(&mut malformed);
-        malformed.extend_from_slice(fields);
-        let mut input = malformed.as_slice();
-        assert!(TxEip8141::decode(&mut input).is_err());
-        assert_eq!(input, &fields[fields.len() - 1..]);
+    fn proof_frame(proof_len: u32) -> Frame {
+        let mut data = vec![0; PROOF_DATA_LENGTH];
+        data[0] = 1;
+        data[64..].copy_from_slice(&proof_len.to_be_bytes());
+        Frame {
+            mode: FrameMode::Proof,
+            target: Address::repeat_byte(0x22),
+            data: data.into(),
+            ..Default::default()
+        }
     }
 
     fn arbitrary_tx(seed: u64) -> TxEip8141 {
@@ -2164,14 +2105,13 @@ mod upstream_tests {
 
     /// Exercise wire representations even when the transaction is not structurally valid.
     fn populated_tx() -> TxEip8141 {
-        let targets =
-            [FrameAddress::Empty, Address::ZERO.into(), Address::repeat_byte(0x22).into()];
+        let targets = [Address::ZERO, Address::repeat_byte(0x22)];
         let modes = [FrameMode::Default, FrameMode::Verify, FrameMode::Sender];
         let lengths = [0, 1, 55, 56, 255, 256];
         TxEip8141 {
             chain_id: u64::MAX,
             nonce: u64::MAX,
-            nonce_keys: None,
+            nonce_keys: vec![U256::ZERO, U256::MAX],
             sender: Address::repeat_byte(0x11),
             frames: (0..MAX_FRAMES)
                 .map(|index| Frame {
@@ -2188,6 +2128,7 @@ mod upstream_tests {
                 max_fee: U256::MAX,
             },
             blob_versioned_hashes: vec![B256::repeat_byte(VERSIONED_HASH_VERSION_KZG); 6],
+            proofs: lengths.iter().map(|len| vec![0x33; *len].into()).collect(),
         }
     }
 
@@ -2207,27 +2148,9 @@ mod upstream_tests {
     }
 
     #[test]
-    fn arbitrary_rlp_roundtrip() {
-        for (case, tx) in roundtrip_transactions().enumerate() {
-            let mut encoded = alloy_rlp::encode(&tx);
-            assert_eq!(tx.length(), encoded.len(), "case {case}");
-            let decoded: TxEip8141 = alloy_rlp::decode_exact(&encoded).unwrap();
-            assert_eq!(decoded, tx, "case {case}");
-            assert_eq!(alloy_rlp::encode(&decoded), encoded, "case {case}");
-
-            // The streaming decoder must consume exactly one transaction.
-            encoded.extend_from_slice(&[0x80, 0xc0]);
-            let mut buf = encoded.as_slice();
-            assert_eq!(TxEip8141::decode(&mut buf).unwrap(), tx, "case {case}");
-            assert_eq!(buf, &[0x80, 0xc0], "case {case}");
-            assert!(alloy_rlp::decode_exact::<TxEip8141>(&encoded).is_err(), "case {case}");
-        }
-    }
-
-    #[test]
     fn arbitrary_2718_and_network_roundtrip() {
         for (case, tx) in roundtrip_transactions().enumerate() {
-            let mut encoded = tx.encoded_2718();
+            let encoded = tx.encoded_2718();
             assert_eq!(tx.encode_2718_len(), encoded.len(), "case {case}");
             let decoded = TxEip8141::decode_2718_exact(&encoded).unwrap();
             assert_eq!(decoded, tx, "case {case}");
@@ -2235,12 +2158,7 @@ mod upstream_tests {
             assert_eq!(tx.tx_hash(), decoded.tx_hash(), "case {case}");
             assert_eq!(decoded.signature_hash(), tx.signature_hash(), "case {case}");
 
-            encoded.extend_from_slice(&[0x80, 0xc0]);
-            let mut buf = encoded.as_slice();
-            assert_eq!(TxEip8141::decode_2718(&mut buf).unwrap(), tx, "case {case}");
-            assert_eq!(buf, &[0x80, 0xc0], "case {case}");
-            assert!(TxEip8141::decode_2718_exact(&encoded).is_err(), "case {case}");
-
+            // The network string bounds the SSZ body, which spans the rest of its input.
             let mut network = Vec::new();
             tx.network_encode(&mut network);
             assert_eq!(tx.network_len(), network.len(), "case {case}");
@@ -2291,7 +2209,7 @@ mod upstream_tests {
             "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         );
         assert!(json["frames"][0].get("target").is_none());
-        assert_eq!(json["frames"][1]["target"], "0x0000000000000000000000000000000000000000");
+        assert_eq!(json["frames"][1]["target"], "0x2222222222222222222222222222222222222222");
         assert!(json.get("signatures").is_none());
         assert_eq!(serde_json::from_value::<TxEip8141>(json).unwrap(), tx);
     }
@@ -2299,19 +2217,18 @@ mod upstream_tests {
     #[test]
     fn proof_bytes_contribute_to_calldata_floor() {
         let mut tx = valid_tx();
-        let mut data = vec![0; 164];
-        data[0] = 1;
-        tx.frames[0] = Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() };
+        tx.frames[0] = proof_frame(100);
+        tx.proofs = vec![vec![0; 100].into()];
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 12_000 + 175 * 64);
+        // The proof frame encodes 75 fixed bytes and its 68-byte claim, then its proof.
+        assert_eq!(tx.gas_limit(), 12_000 + (75 + 68 + 100) * 64);
     }
 
     #[test]
     fn proof_floor_can_exceed_execution_cap() {
         let mut tx = valid_tx();
-        let mut data = vec![0; 64 + 262_144];
-        data[0] = 1;
-        tx.frames[0] = Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() };
+        tx.frames[0] = proof_frame(262_144);
+        tx.proofs = vec![vec![0; 262_144].into()];
         assert_eq!(
             tx.validate(),
             Err(TxEip8141ValidationError::ExecutionGasLimit(tx.calculate_calldata_floor()))
@@ -2468,12 +2385,22 @@ mod upstream_tests {
     }
 
     #[test]
-    fn canonical_rlp_fixture() {
+    fn canonical_ssz_fixture() {
         let mut tx = valid_tx();
         tx.sender = Address::repeat_byte(0x11);
-        // Independently assembled: type 6; seven-field list; one six-field frame.
+        // Independently assembled: type, two offsets, then the payload union with one frame.
         let expected = hex!(
-            "06e601c080941111111111111111111111111111111111111111c9c8808080c280808080c28080c0"
+            "06" "08000000" "e0000000"
+            "01" "0100000000000000000000000000000000000000000000000000000000000000"
+            "88000000" "0000000000000000" "1111111111111111111111111111111111111111"
+            "88000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "d7000000"
+            "04000000" "01" "00" "00" "0000000000000000000000000000000000000000"
+            "00000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "4a000000"
         );
         assert_eq!(tx.encoded_2718(), expected);
         assert_eq!(tx.encode_2718_len(), expected.len());
@@ -2481,27 +2408,22 @@ mod upstream_tests {
     }
 
     #[test]
-    fn rlp_boundaries_and_signing_elision() {
+    fn ssz_size_boundaries_and_signing_elision() {
         for len in [0, 1, 54, 55, 56, 255, 256, 65_535] {
             let mut tx = valid_tx();
             tx.frames[0].data = vec![0x81; len].into();
-            let mut data = vec![0x82; 64 + len];
-            tx.frames.insert(
-                0,
-                Frame { mode: FrameMode::Proof, data: data.clone().into(), ..Default::default() },
-            );
+            tx.frames.insert(0, proof_frame(len as u32));
+            tx.proofs = vec![vec![0x82; len].into()];
             let encoded = tx.encoded_2718();
             assert_eq!(tx.encode_2718_len(), encoded.len());
             assert_eq!(TxEip8141::decode_2718_exact(&encoded).unwrap(), tx);
             let hash = tx.signature_hash();
             let gas = tx.gas_limits();
             let mut changed = tx.clone();
-            data[64..].fill(0);
-            changed.frames[0].data = data.clone().into();
+            changed.proofs[0] = vec![0; len].into();
             assert_eq!(changed.signature_hash(), hash);
             assert_eq!(changed.gas_limits(), gas);
-            data.push(0);
-            changed.frames[0].data = data.into();
+            changed.frames[0] = proof_frame(len as u32 + 1);
             assert_ne!(changed.signature_hash(), hash);
             let mut network = Vec::new();
             tx.network_encode(&mut network);
@@ -2511,7 +2433,7 @@ mod upstream_tests {
     }
 
     #[test]
-    fn malformed_rlp_is_rejected() {
+    fn malformed_ssz_is_rejected() {
         let encoded = valid_tx().encoded_2718();
         for len in 0..encoded.len() {
             assert!(TxEip8141::decode_2718_exact(&encoded[..len]).is_err());
@@ -2519,19 +2441,17 @@ mod upstream_tests {
         let mut extra = encoded.clone();
         extra.push(0x80);
         assert!(TxEip8141::decode_2718_exact(&extra).is_err());
-        let mut body = &encoded[1..];
-        let header = Header::decode(&mut body).unwrap();
-        for adjustment in [-1, 1] {
-            let mut malformed = Vec::new();
-            Header {
-                list: true,
-                payload_length: (header.payload_length as isize + adjustment) as usize,
-            }
-            .encode(&mut malformed);
-            malformed.extend_from_slice(body);
-            malformed.push(0x80);
-            assert!(TxEip8141::decode(&mut malformed.as_slice()).is_err());
-        }
+        // The payload is a union with one option.
+        let mut selector = encoded.clone();
+        selector[9] = 2;
+        assert!(TxEip8141::decode_2718_exact(&selector).is_err());
+        // The chain ID is a little-endian uint256 after the selector, and must fit in 64 bits.
+        let mut chain_id = encoded;
+        chain_id[10 + 8] = 1;
+        assert!(matches!(
+            TxEip8141::decode_2718_exact(&chain_id),
+            Err(Eip2718Error::RlpError(alloy_rlp::Error::Custom("chain ID exceeds 64 bits")))
+        ));
     }
 
     #[test]
@@ -2544,25 +2464,14 @@ mod upstream_tests {
             };
             assert_eq!(validate_frame_count(count), expected);
             let tx = TxEip8141 { frames: vec![Frame::default(); count], ..valid_tx() };
-            let encoded = alloy_rlp::encode(&tx);
-            let decoded = TxEip8141::decode(&mut encoded.as_slice());
+            let decoded = TxEip8141::decode_2718_exact(&tx.encoded_2718());
             if count <= MAX_FRAMES {
                 assert_eq!(decoded.unwrap(), tx);
             } else {
-                assert_eq!(decoded, Err(alloy_rlp::Error::Custom("too many EIP-8141 frames")));
-                let mut fields = Vec::new();
-                tx.rlp_encode_fields(&mut fields);
-                assert_eq!(TxEip8141::rlp_decode_fields(&mut fields.as_slice()).unwrap(), tx);
-                let mut malformed = encoded;
-                let last_frame = malformed.len()
-                    - tx.fees.length()
-                    - tx.blob_versioned_hashes.length()
-                    - tx.frames.last().unwrap().length();
-                malformed[last_frame] = 0xff;
-                assert_eq!(
-                    TxEip8141::decode(&mut malformed.as_slice()),
-                    Err(alloy_rlp::Error::Custom("too many EIP-8141 frames"))
-                );
+                assert!(matches!(
+                    decoded,
+                    Err(Eip2718Error::RlpError(alloy_rlp::Error::Custom("list exceeds its limit")))
+                ));
             }
         }
     }
@@ -2612,12 +2521,12 @@ mod upstream_tests {
         let mut frame = Frame::default();
         for scope in [ApprovalScope::Execution, ApprovalScope::ExecutionAndPayment] {
             frame.flags = scope as u8;
-            for target in [FrameAddress::default(), sender.into()] {
+            for target in [Address::ZERO, sender] {
                 frame.target = target;
                 assert_eq!(validate_frame_fields(&frame, sender, 1), Ok(()));
             }
-            for target in [Address::ZERO, Address::repeat_byte(1)] {
-                frame.target = target.into();
+            {
+                frame.target = Address::repeat_byte(1);
                 assert_eq!(
                     validate_frame_fields(&frame, sender, 1),
                     Err(Error::ExecutionApprovalTarget { index: 1 })
@@ -2701,7 +2610,7 @@ mod upstream_tests {
         use TxEip8141ValidationError as Error;
         let expiry = Frame {
             mode: FrameMode::Verify,
-            target: EXPIRY_VERIFIER.into(),
+            target: EXPIRY_VERIFIER,
             data: Bytes::from(1_000u64.to_be_bytes().to_vec()),
             ..Default::default()
         };
@@ -2825,12 +2734,15 @@ mod upstream_tests {
         let mut tx = valid_tx();
         tx.frames[0].data = vec![0, 1].into();
         tx.frames[0].limits = FrameLimits { execution: 0, state: 1_000 };
-        tx.frames.insert(
-            0,
-            Frame { mode: FrameMode::Proof, data: vec![3; 64 + 65].into(), ..Default::default() },
-        );
+        let mut proof = proof_frame(65);
+        let mut data = proof.data.to_vec();
+        data[..64].fill(3);
+        proof.data = data.into();
+        tx.frames.insert(0, proof);
+        tx.proofs = vec![vec![3; 65].into()];
         let fixed = 12_000 + 2 * 475;
-        let floor = 12_000 + 153 * 64;
+        // Both frames are encoded, and the proof counts beside its claim.
+        let floor = 12_000 + (tx.frames.iter().map(Ssz::ssz_len).sum::<usize>() as u64 + 65) * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
@@ -2844,69 +2756,60 @@ mod upstream_tests {
         let mut tx = valid_tx();
         tx.frames[0].mode = FrameMode::Sender;
         tx.frames[0].value = U256::from(1);
-        for (target, expected) in [(FrameAddress::default(), 12_576), (tx.sender.into(), 13_856)] {
+        // A zero target and the sender encode to the same length, and neither pays a transfer.
+        for target in [Address::ZERO, tx.sender] {
             tx.frames[0].target = target;
-            assert_eq!(tx.gas_limit(), expected);
+            assert_eq!(tx.gas_limit(), 16_800);
         }
-        tx.frames[0].target = Address::repeat_byte(1).into();
+        tx.frames[0].target = Address::repeat_byte(1);
         assert_eq!(tx.gas_limit(), 18_475);
     }
     #[test]
-    fn reserved_nonce_list_is_mandatory_and_empty() {
+    fn reserved_nonce_keys_must_be_empty() {
         let mut tx = valid_tx();
-        let canonical = tx.encoded_2718();
-        tx.nonce_keys = Some(vec![]);
-        assert_eq!(tx.encoded_2718(), canonical);
-        assert_eq!(tx.frame_calldata_tokens(), 0);
-        assert_eq!(tx.frame_calldata_len(), 0);
         for keys in [vec![U256::ZERO], vec![U256::ONE, U256::from(2)]] {
-            tx.nonce_keys = Some(keys);
-            assert!(tx.validate().is_err());
-            assert!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).is_err());
+            tx.nonce_keys = keys;
+            assert_eq!(
+                tx.validate(),
+                Err(TxEip8141ValidationError::NonceKeys("nonce keys must be empty"))
+            );
+            // Keys still encode, so the EIP-8250 vectors decode.
+            assert_eq!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap(), tx);
         }
-        let mut fields = Vec::new();
-        tx.chain_id.encode(&mut fields);
-        tx.nonce.encode(&mut fields);
-        assert!(TxEip8141::rlp_decode_fields(&mut fields.as_slice()).is_err());
     }
 
     #[test]
-    fn transaction_identity_matches_spec_vectors() {
-        // EELS Bogota reference ea8e8fe: mandatory reserved list and proof elision.
-        for (raw, sig_hash, tx_hash) in [
-            (
-                "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-                "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
-                "0x4a9d8f6d79d68cce3718e08df2317e39e5422098d54fbd4faa4fa37102d415a0",
-            ),
-            (
-                "0x06f8bd01c007941111111111111111111111111111111111111111f893f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-                "0x4204634a76c3462cbf6e5f52c6dc7136f0ee942c0df47a21d669eb4827a1bca4",
-                "0x0a120eec750116dcba2c8c001d20ea388199c761339319ae48f17847923ed974",
-            ),
-            (
-                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-                "0x917901eaab808f576364c038681fc7b3ce5e222611c6e93ba8156b2dafb89095",
-            ),
-            (
-                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-                "0x827665a287b0f8b41bd0627f4900f6fa63d77fecc6b450773d9208221001aef6",
-            ),
-            (
-                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-                "0xf757c8496517b98f9f179b953c0294f0ac24655095317a5c5c7a7728eb9372f0",
-            ),
+    fn matches_spec_hash_vectors() {
+        // EIP-8141 and EIP-8250 assets of ethereum/EIPs#12845 at f3d69cf.
+        for vectors in [
+            include_str!("../../testdata/eip8141/eip8141-transaction-hash-vectors.json"),
+            include_str!("../../testdata/eip8141/eip8250-transaction-hash-vectors.json"),
         ] {
-            let tx =
-                TxEip8141::decode_2718_exact(&alloy_primitives::hex::decode(raw).unwrap()).unwrap();
-            assert_eq!(tx.signature_hash(), sig_hash.parse::<B256>().unwrap());
-            assert_eq!(tx.tx_hash(), tx_hash.parse::<B256>().unwrap());
-            let envelope = crate::TxEnvelope::Eip8141(tx.clone().seal_slow());
-            assert_eq!(envelope.trie_hash(), keccak256(tx.encoded_2718()));
-            assert_eq!(*envelope.tx_hash(), tx.tx_hash());
+            let vectors: serde_json::Value = serde_json::from_str(vectors).unwrap();
+            for vector in vectors.as_array().unwrap() {
+                let field = |name: &str| vector[name].as_str().unwrap();
+                let root = |name: &str| field(name).parse::<B256>().unwrap();
+                let name = field("name");
+                let raw = hex::decode(field("rawTransaction")).unwrap();
+                let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
+                assert_eq!(tx.encoded_2718(), raw, "{name}");
+                assert_eq!(tx.payload_root(), root("payloadRoot"), "{name}");
+                assert_eq!(tx.signature_hash(), root("sigHash"), "{name}");
+                assert_eq!(ssz::list_root(&tx.proofs), root("proofsRoot"), "{name}");
+                assert_eq!(tx.tree_root(), root("txRoot"), "{name}");
+                assert_eq!(tx.tx_hash(), root("txHash"), "{name}");
+                if let Some(preimage) = vector["partial"]["signingPreimage"].as_str() {
+                    let mut encoded = Vec::new();
+                    tx.encode_for_signing(&mut encoded);
+                    assert_eq!(encoded, hex::decode(preimage).unwrap(), "{name}");
+                }
+
+                let envelope = crate::TxEnvelope::Eip8141(tx.clone().seal_slow());
+                assert_eq!(*envelope.tx_hash(), tx.tx_hash(), "{name}");
+                let mut trie_value = Vec::new();
+                envelope.encode_trie_value(&mut trie_value);
+                assert_eq!(keccak256(&trie_value), tx.tx_hash(), "{name}");
+            }
         }
     }
 }

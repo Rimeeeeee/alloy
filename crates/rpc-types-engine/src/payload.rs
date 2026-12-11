@@ -10,7 +10,7 @@ use alloc::{
 };
 use alloy_consensus::{
     constants::MAXIMUM_EXTRA_DATA_SIZE, Blob, Block, BlockBody, BlockHeader, Bytes48, Header,
-    HeaderInfo, Transaction, EMPTY_OMMER_ROOT_HASH,
+    HeaderInfo, Transaction, TxEip8141, EMPTY_OMMER_ROOT_HASH,
 };
 #[cfg(feature = "kzg")]
 use alloy_eips::eip4844::{AsAlloy, AsCkzg};
@@ -24,6 +24,7 @@ use alloy_eips::{
     eip7685::Requests,
     eip7840::BlobParams,
     eip7928::EMPTY_BLOCK_ACCESS_LIST_HASH,
+    eip8141::FRAME_TX_TYPE,
     BlockNumHash,
 };
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, Sealable, Sealed, B256, B64, U256};
@@ -899,9 +900,10 @@ impl ExecutionPayloadV1 {
             return Err(PayloadError::ExtraData(self.extra_data));
         }
 
-        let transactions_root = transactions_root.unwrap_or_else(|| {
-            alloy_consensus::proofs::ordered_trie_root_encoded(&self.transactions)
-        });
+        let transactions_root = match transactions_root {
+            Some(root) => root,
+            None => raw_transactions_root(&self.transactions)?,
+        };
 
         let header = Header {
             parent_hash: self.parent_hash,
@@ -4102,6 +4104,28 @@ where
     }
 }
 
+// Computes the transactions root of raw transactions. A frame transaction commits to its tree
+// root rather than its bytes, so it is decoded first.
+fn raw_transactions_root(transactions: &[Bytes]) -> Result<B256, PayloadError> {
+    if !transactions.iter().any(|tx| tx.first() == Some(&FRAME_TX_TYPE)) {
+        return Ok(alloy_consensus::proofs::ordered_trie_root_encoded(transactions));
+    }
+    let values = transactions
+        .iter()
+        .map(|tx| {
+            if tx.first() != Some(&FRAME_TX_TYPE) {
+                return Ok(tx.to_vec());
+            }
+            let mut value = Vec::new();
+            TxEip8141::decode_2718_exact(tx)
+                .map_err(alloy_rlp::Error::from)?
+                .encode_trie_value(&mut value);
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, PayloadError>>()?;
+    Ok(alloy_consensus::proofs::ordered_trie_root_encoded(&values))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4111,6 +4135,45 @@ mod tests {
     use alloy_primitives::{b256, hex};
     use similar_asserts::assert_eq;
     use std::path::PathBuf;
+
+    #[test]
+    fn raw_frame_transactions_commit_to_their_tree_root() {
+        let frame =
+            TxEip8141 { chain_id: 1, frames: vec![Default::default()], ..Default::default() };
+        let legacy = TxEnvelope::Legacy(alloy_consensus::SignableTransaction::into_signed(
+            alloy_consensus::TxLegacy::default(),
+            alloy_primitives::Signature::test_signature(),
+        ));
+        let envelopes = [TxEnvelope::Eip8141(frame.seal_slow()), legacy];
+        let mut payload = ExecutionPayloadV1 {
+            parent_hash: B256::ZERO,
+            fee_recipient: Address::ZERO,
+            state_root: B256::ZERO,
+            receipts_root: B256::ZERO,
+            logs_bloom: Bloom::ZERO,
+            prev_randao: B256::ZERO,
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Bytes::new(),
+            base_fee_per_gas: U256::ZERO,
+            block_hash: B256::ZERO,
+            transactions: envelopes.iter().map(|tx| tx.encoded_2718().into()).collect(),
+        };
+        let block = payload.clone().into_block_raw().unwrap();
+        assert_eq!(
+            block.header.transactions_root,
+            alloy_consensus::proofs::calculate_transaction_root(&envelopes)
+        );
+        assert_ne!(
+            block.header.transactions_root,
+            alloy_consensus::proofs::ordered_trie_root_encoded(&payload.transactions)
+        );
+
+        payload.transactions[0] = Bytes::from_static(&[FRAME_TX_TYPE, 0]);
+        assert!(matches!(payload.into_block_raw(), Err(PayloadError::Decode(_))));
+    }
 
     #[test]
     fn convert_empty_bundle() {

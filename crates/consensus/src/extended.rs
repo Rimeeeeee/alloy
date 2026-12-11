@@ -183,6 +183,13 @@ where
             Self::Other(tx) => tx.trie_hash(),
         }
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::BuiltIn(envelope) => envelope.encode_trie_value(out),
+            Self::Other(tx) => tx.encode_trie_value(out),
+        }
+    }
 }
 
 impl<B, T> Encodable for Extended<B, T>

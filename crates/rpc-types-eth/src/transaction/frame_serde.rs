@@ -206,8 +206,8 @@ impl<'de, E: serde::de::Error> Deserializer<'de> for NarrowPriority<E> {
 mod tests {
     use crate::{Transaction, TransactionInfo, TransactionRequest};
     use alloy_consensus::{transaction::Recovered, TxEip8141, TxEnvelope};
-    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, TransactionFees};
-    use alloy_primitives::{Address, Sealable, U256};
+    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, TransactionFees, PROOF_DATA_LENGTH};
+    use alloy_primitives::{Address, Bytes, Sealable, U256};
     use serde_json::json;
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
         let frame = &request.frames.as_ref().unwrap()[0];
         assert_eq!(frame.execution_gas, Some(0x123));
         assert_eq!(frame.state_gas, Some(0x45));
-        assert!(frame.target.address().is_none());
+        assert!(frame.target.is_zero());
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["frames"][0]["executionGas"], "0x123");
         assert!(value["frames"][0].get("limits").is_none());
@@ -228,10 +228,50 @@ mod tests {
     }
 
     #[test]
+    fn request_carries_frame_proofs_beside_blob_fields() {
+        let mut data = [0; PROOF_DATA_LENGTH];
+        data[0] = 1;
+        data[PROOF_DATA_LENGTH - 1] = 2;
+        let tx = TxEip8141 {
+            chain_id: 1,
+            sender: Address::repeat_byte(1),
+            frames: vec![
+                Frame {
+                    mode: FrameMode::Proof,
+                    target: Address::repeat_byte(2),
+                    data: Bytes::copy_from_slice(&data),
+                    ..Default::default()
+                },
+                Frame::default(),
+            ],
+            proofs: vec![Bytes::from_static(&[7, 7])],
+            ..Default::default()
+        };
+        let request: TransactionRequest = tx.clone().into();
+        assert!(request.has_frame_proofs());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["frameProofs"], json!(["0x0707"]));
+        assert!(json.get("proofs").is_none());
+        let decoded: TransactionRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.frame_proofs, Some(tx.proofs.clone()));
+        assert_eq!(decoded.build_8141().unwrap(), tx);
+
+        // Without proofs the request builds the unsigned transaction.
+        let unsigned = TransactionRequest { frame_proofs: None, ..request.clone() };
+        assert!(!unsigned.has_frame_proofs());
+        assert_eq!(unsigned.build_8141().unwrap(), TxEip8141 { proofs: Vec::new(), ..tx });
+
+        let missing = TransactionRequest { frame_proofs: Some(Vec::new()), ..request };
+        assert_eq!(
+            missing.build_8141().unwrap_err().to_string(),
+            "frame proof count does not match the proof frames"
+        );
+    }
+
+    #[test]
     fn request_round_trips_canonical_full_width_fee_fields() {
         let tx = TxEip8141 {
             sender: Address::repeat_byte(1),
-            nonce_keys: Some(vec![]),
             frames: vec![Frame::default()],
             fees: TransactionFees { max_fee: U256::MAX, max_priority_fee_per_gas: U256::MAX },
             ..Default::default()
@@ -407,12 +447,14 @@ mod tests {
 
     #[test]
     fn unsigned_frame_requests_preserve_claims_and_reject_the_removed_signature_list() {
-        let mut data = vec![0u8; 64];
+        let mut data = vec![0u8; PROOF_DATA_LENGTH];
         data[0] = 1;
+        data[PROOF_DATA_LENGTH - 1] = 65;
         let request: TransactionRequest = serde_json::from_value(json!({
             "type":"0x6", "from":Address::repeat_byte(0x11), "chainId":"0x1", "nonce":"0x0", "nonceKeys":[],
             "frames":[{"mode":"0x3", "target":alloy_eips::eip8141::SECP256K1_VERIFIER,
                 "executionGas":"0xc1c", "stateGas":"0x0", "data":alloy_primitives::Bytes::from(data)}],
+            "frameProofs":[Bytes::from(vec![0x11; 65])],
             "maxFee":"0x1", "maxPriorityFeePerGas":"0x0", "blobVersionedHashes":[]
         })).unwrap();
         assert!(request.clone().build_8141().is_ok());
@@ -461,7 +503,6 @@ mod tests {
         let priority_fee = U256::from(1) << 200;
         let transaction = TxEip8141 {
             sender,
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

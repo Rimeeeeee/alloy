@@ -15,12 +15,12 @@ pub use alloy_trie::root::{
 
 /// Calculate a transaction root.
 ///
-/// `(rlp(index), encoded(tx))` pairs.
+/// `(rlp(index), trie_value(tx))` pairs, see [`Encodable2718::encode_trie_value`].
 pub fn calculate_transaction_root<T>(transactions: &[T]) -> B256
 where
     T: Encodable2718,
 {
-    ordered_trie_root_with_encoder(transactions, |tx: &T, buf| tx.encode_2718(buf))
+    ordered_trie_root_with_encoder(transactions, |tx: &T, buf| tx.encode_trie_value(buf))
 }
 
 /// Calculates the root hash of the withdrawals.
@@ -48,7 +48,7 @@ pub fn calculate_receipt_root<T>(receipts: &[T]) -> B256
 where
     T: Encodable2718,
 {
-    ordered_trie_root_with_encoder(receipts, |r, buf| r.encode_2718(buf))
+    ordered_trie_root_with_encoder(receipts, |r, buf| r.encode_trie_value(buf))
 }
 
 #[cfg(test)]

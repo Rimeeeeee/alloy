@@ -9,8 +9,12 @@ use crate::{
     EthereumTxEnvelope, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxEip8141,
     TxLegacy, TxType,
 };
-use alloy_eips::{eip2718::Eip2718Result, Typed2718};
-use alloy_primitives::{ChainId, Sealable, Signature, TxHash};
+use alloy_eips::{
+    eip2718::{Decodable2718, Eip2718Result},
+    eip8141::ssz::Ssz,
+    Typed2718,
+};
+use alloy_primitives::{keccak256, ChainId, Sealable, Signature, TxHash, B256};
 use alloy_rlp::{Buf, BufMut, Decodable};
 
 /// Basic typed transaction which can contain both [`TxEip4844`] and [`TxEip4844WithSidecar`].
@@ -158,7 +162,7 @@ impl<Eip4844: RlpEcdsaDecodableTx> EthereumTypedTransaction<Eip4844> {
             0x02 => Ok(Self::Eip1559(TxEip1559::decode(buf)?)),
             0x03 => Ok(Self::Eip4844(Eip4844::rlp_decode(buf)?)),
             0x04 => Ok(Self::Eip7702(TxEip7702::decode(buf)?)),
-            0x06 => Ok(Self::Eip8141(TxEip8141::decode(buf)?)),
+            0x06 => Ok(Self::Eip8141(TxEip8141::typed_decode(tx_type, buf)?)),
             _ => Err(Eip2718Error::UnexpectedType(tx_type)),
         }
     }
@@ -274,6 +278,8 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTypedTransaction<Eip4844> {
     }
 }
 
+// A frame transaction is unsigned and SSZ encoded, so its SSZ body stands in for the signed RLP
+// fields, as an RLP string.
 impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
     for EthereumTypedTransaction<Eip4844>
 {
@@ -284,7 +290,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_header_signed(signature),
             Self::Eip4844(tx) => tx.rlp_header_signed(signature),
             Self::Eip7702(tx) => tx.rlp_header_signed(signature),
-            Self::Eip8141(tx) => tx.rlp_header(),
+            Self::Eip8141(tx) => alloy_rlp::Header { list: false, payload_length: tx.ssz_len() },
         }
     }
 
@@ -295,7 +301,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encoded_length_with_signature(signature),
             Self::Eip4844(tx) => tx.rlp_encoded_length_with_signature(signature),
             Self::Eip7702(tx) => tx.rlp_encoded_length_with_signature(signature),
-            Self::Eip8141(tx) => tx.rlp_encoded_length(),
+            Self::Eip8141(_) => self.rlp_header_signed(signature).length_with_payload(),
         }
     }
 
@@ -306,7 +312,10 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encode_signed(signature, out),
             Self::Eip4844(tx) => tx.rlp_encode_signed(signature, out),
             Self::Eip7702(tx) => tx.rlp_encode_signed(signature, out),
-            Self::Eip8141(tx) => tx.rlp_encode(out),
+            Self::Eip8141(tx) => {
+                self.rlp_header_signed(signature).encode(out);
+                tx.ssz_encode(out);
+            }
         }
     }
 
@@ -355,7 +364,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip4844(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip7702(tx) => tx.rlp_encoded_fields_length(),
-            Self::Eip8141(tx) => tx.rlp_encoded_fields_length(),
+            Self::Eip8141(tx) => tx.ssz_len(),
         }
     }
 
@@ -366,7 +375,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encode_fields(out),
             Self::Eip4844(tx) => tx.rlp_encode_fields(out),
             Self::Eip7702(tx) => tx.rlp_encode_fields(out),
-            Self::Eip8141(tx) => tx.rlp_encode_fields(out),
+            Self::Eip8141(tx) => tx.ssz_encode(out),
         }
     }
 
@@ -492,6 +501,14 @@ impl<Eip4844: SignableTransaction<Signature>> SignableTransaction<Signature>
             Self::Eip4844(tx) => tx.payload_len_for_signature(),
             Self::Eip7702(tx) => tx.payload_len_for_signature(),
             Self::Eip8141(tx) => tx.payload_len_for_signature(),
+        }
+    }
+
+    fn signature_hash(&self) -> B256 {
+        match self {
+            // EIP-8141 hashes its signing preimage with SHA-256.
+            Self::Eip8141(tx) => tx.signature_hash(),
+            _ => keccak256(self.encoded_for_signing()),
         }
     }
 }

@@ -62,6 +62,7 @@ mod tx_type;
 
 mod delegate;
 pub(crate) use delegate::delegate_transaction;
+pub(crate) use eip8141::ssz_error;
 
 mod meta;
 pub use meta::{TransactionInfo, TransactionMeta};
