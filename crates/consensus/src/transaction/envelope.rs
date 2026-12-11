@@ -2207,7 +2207,7 @@ mod tests {
 #[cfg(all(test, feature = "arbitrary"))]
 mod fuzz_tests {
     use super::*;
-    use alloy_eips::eip2718::Decodable2718;
+    use alloy_eips::eip2718::{Decodable2718, Eip2718Error};
     use alloy_rlp::{Decodable, Header};
     use arbitrary::{Arbitrary, Unstructured};
     use rand::{rngs::StdRng, Rng, RngCore, SeedableRng};
@@ -2226,16 +2226,26 @@ mod fuzz_tests {
 
             for mut encoded in [network.clone(), tx.encoded_2718()] {
                 let mut buf = encoded.as_slice();
-                let decoded = EthereumTxEnvelope::<TxEip4844>::network_decode(&mut buf).unwrap();
+                let decoded = EthereumTxEnvelope::<TxEip4844>::network_decode(&mut buf);
+                // An unwrapped SSZ body would span the rest of its input, so it is rejected.
+                if tx.is_eip8141() && encoded.len() < network.len() {
+                    assert!(
+                        matches!(
+                            decoded,
+                            Err(Eip2718Error::RlpError(alloy_rlp::Error::Custom(
+                                "unwrapped frame transaction"
+                            )))
+                        ),
+                        "seed {seed}"
+                    );
+                    continue;
+                }
+                let decoded = decoded.unwrap();
                 assert_eq!(decoded, tx, "seed {seed}");
                 assert!(buf.is_empty(), "seed {seed}");
                 assert_eq!(alloy_rlp::encode(&decoded), network, "seed {seed}");
 
-                // Both wrapped and unwrapped inputs must leave the next transaction untouched,
-                // except an unwrapped SSZ body, which spans the rest of its input.
-                if tx.is_eip8141() && encoded.len() < network.len() {
-                    continue;
-                }
+                // Both wrapped and unwrapped inputs must leave the next transaction untouched.
                 encoded.extend_from_slice(&network);
                 let mut buf = encoded.as_slice();
                 assert_eq!(

@@ -164,9 +164,11 @@ pub trait Decodable2718: Sized {
     /// without the RLP string wrapper. Successful decoding therefore does not establish canonical
     /// network encoding, and re-encoding may produce different bytes. Requiring the wrapper would
     /// be a breaking change for callers relying on this behavior. Use [`Self::decode_2718`] when
-    /// decoding the direct EIP-2718 format.
+    /// decoding the direct EIP-2718 format. An [EIP-8141] frame transaction must be wrapped, since
+    /// its SSZ body is not self-delimiting and would absorb what follows it in a list.
     ///
     /// [EIP-2718]: https://eips.ethereum.org/EIPS/eip-2718
+    /// [EIP-8141]: https://eips.ethereum.org/EIPS/eip-8141
     fn network_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
         // Keep the original buffer around by copying it.
         let mut h_decode = *buf;
@@ -187,6 +189,9 @@ pub trait Decodable2718: Sized {
         }
         if !has_string_header {
             let ty = buf.get_u8();
+            if ty == crate::eip8141::FRAME_TX_TYPE {
+                return Err(alloy_rlp::Error::Custom("unwrapped frame transaction").into());
+            }
             return Self::typed_decode(ty, buf);
         }
 
