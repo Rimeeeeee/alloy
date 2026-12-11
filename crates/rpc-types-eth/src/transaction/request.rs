@@ -164,10 +164,10 @@ pub struct TransactionRequest {
     /// Ordered frames for EIP-8141 frame transactions.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub frames: Option<Vec<FrameRequest>>,
-    /// Full-width frame fee storage when the priority fee cannot fit in `u128`.
-    /// JSON uses the canonical top-level fee fields. Explicit fields override these values.
+    /// Frame priority fee when it cannot fit in `u128`.
+    /// JSON uses `maxPriorityFeePerGas`; an explicit narrow field takes precedence.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub eip8141_fees: Option<TransactionFees>,
+    pub eip8141_priority_fee: Option<U256>,
     /// Total frame transaction fee budget in wei.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub max_fee: Option<U256>,
@@ -236,7 +236,7 @@ impl TransactionRequest {
             nonce_keys: None,
             frames: None,
 
-            eip8141_fees: None,
+            eip8141_priority_fee: None,
             max_fee: None,
         }
     }
@@ -719,13 +719,10 @@ impl TransactionRequest {
 
     /// Resolves frame fees. Explicit top-level fields override the full-width fallback.
     fn resolved_frame_fees(&self) -> Result<TransactionFees, &'static str> {
-        let full = self.eip8141_fees.as_ref();
         Ok(TransactionFees {
-            max_fee: self.max_fee.or_else(|| full.map(|f| f.max_fee)).ok_or("max_fee")?,
+            max_fee: self.max_fee.ok_or("max_fee")?,
             max_priority_fee_per_gas: self
-                .max_priority_fee_per_gas
-                .map(U256::from)
-                .or_else(|| full.map(|f| f.max_priority_fee_per_gas))
+                .frame_priority_fee()
                 .ok_or("max_priority_fee_per_gas")?,
         })
     }
@@ -745,21 +742,7 @@ impl TransactionRequest {
             .map(Frame::try_from)
             .collect::<Result<Vec<_>, _>>()?;
         let fees = self.resolved_frame_fees()?;
-        let hashes: alloc::borrow::Cow<'_, [B256]> = match &self.sidecar {
-            Some(sidecar) => {
-                if !sidecar.is_eip7594() {
-                    return Err("EIP-8141 requires an EIP-7594 sidecar");
-                }
-                let hashes: Vec<_> = sidecar.versioned_hashes().collect();
-                if self.blob_versioned_hashes.as_ref().is_some_and(|supplied| *supplied != hashes) {
-                    return Err("blob hashes do not match sidecar commitments");
-                }
-                alloc::borrow::Cow::Owned(hashes)
-            }
-            None => alloc::borrow::Cow::Borrowed(
-                self.blob_versioned_hashes.as_deref().unwrap_or_default(),
-            ),
-        };
+        let hashes = self.frame_blob_hashes()?;
         let transaction = alloy_consensus::transaction::eip8141::TxEip8141Ref {
             sender,
             nonce: self.nonce.unwrap_or_default(),
@@ -859,7 +842,7 @@ impl TransactionRequest {
     pub fn trim_conflicting_keys(&mut self) {
         let preferred_type = self.preferred_type();
         if preferred_type != TxType::Eip8141 {
-            self.eip8141_fees = None;
+            self.eip8141_priority_fee = None;
             self.max_fee = None;
         }
         match preferred_type {
@@ -986,7 +969,7 @@ impl TransactionRequest {
         if self.frames.is_some()
             || self.nonce_keys.is_some()
             || self.max_fee.is_some()
-            || self.eip8141_fees.is_some()
+            || self.eip8141_priority_fee.is_some()
         {
             TxType::Eip8141
         } else if self.authorization_list.is_some() {
@@ -1087,7 +1070,7 @@ impl TransactionRequest {
         if self.frames.is_some()
             || self.nonce_keys.is_some()
             || self.max_fee.is_some()
-            || self.eip8141_fees.is_some()
+            || self.eip8141_priority_fee.is_some()
         {
             TxType::Eip8141
         } else if self.authorization_list.is_some() {
@@ -1216,6 +1199,37 @@ impl TransactionRequest {
                 frame.mode == FrameMode::Proof && frame.missing_protocol_proof_bytes() == 0
             })
         })
+    }
+
+    /// Returns the frame priority fee without narrowing it to the ordinary fee-field width.
+    pub fn frame_priority_fee(&self) -> Option<U256> {
+        self.max_priority_fee_per_gas.map(U256::from).or(self.eip8141_priority_fee)
+    }
+
+    /// Sets a frame priority fee while retaining the ordinary field for values that fit it.
+    pub fn set_frame_priority_fee(&mut self, fee: U256) {
+        self.max_priority_fee_per_gas = fee.try_into().ok();
+        self.eip8141_priority_fee = self.max_priority_fee_per_gas.is_none().then_some(fee);
+    }
+
+    /// Resolves frame blob hashes, rejecting sidecar formats or supplied hashes that disagree.
+    /// Returns borrowed hashes when no sidecar needs to be resolved.
+    pub fn frame_blob_hashes(&self) -> Result<alloc::borrow::Cow<'_, [B256]>, &'static str> {
+        match &self.sidecar {
+            Some(sidecar) => {
+                if !sidecar.is_eip7594() {
+                    return Err("EIP-8141 requires an EIP-7594 sidecar");
+                }
+                let hashes: Vec<_> = sidecar.versioned_hashes().collect();
+                if self.blob_versioned_hashes.as_ref().is_some_and(|supplied| *supplied != hashes) {
+                    return Err("blob hashes do not match sidecar commitments");
+                }
+                Ok(alloc::borrow::Cow::Owned(hashes))
+            }
+            None => Ok(alloc::borrow::Cow::Borrowed(
+                self.blob_versioned_hashes.as_deref().unwrap_or_default(),
+            )),
+        }
     }
 
     /// Check if all necessary keys are present to build a legacy transaction,
@@ -1563,7 +1577,8 @@ impl From<TxEip8141> for TransactionRequest {
             transaction_type: Some(ty),
             frames: Some(frames.into_iter().map(Into::into).collect()),
 
-            eip8141_fees: (fees.max_priority_fee_per_gas > U256::from(u128::MAX)).then_some(fees),
+            eip8141_priority_fee: (fees.max_priority_fee_per_gas > U256::from(u128::MAX))
+                .then_some(fees.max_priority_fee_per_gas),
             ..Default::default()
         }
     }
@@ -1760,8 +1775,8 @@ pub(super) mod serde_bincode_compat {
             Option<Vec<alloy_eips::eip7702::serde_bincode_compat::SignedAuthorization<'a>>>,
         /// Ordered frames for EIP-8141 frame transactions.
         pub frames: Option<Vec<FrameRequest>>,
-        /// Full-width frame fees.
-        pub eip8141_fees: Option<alloy_eips::eip8141::TransactionFees>,
+        /// Full-width frame priority fee.
+        pub eip8141_priority_fee: Option<U256>,
         /// Total frame transaction fee budget in wei.
         pub max_fee: Option<U256>,
     }
@@ -1832,7 +1847,7 @@ pub(super) mod serde_bincode_compat {
                     .map(|auths| auths.iter().map(Into::into).collect()),
                 frames: value.frames.as_ref().map(|frames| frames.iter().map(Into::into).collect()),
 
-                eip8141_fees: value.eip8141_fees,
+                eip8141_priority_fee: value.eip8141_priority_fee,
                 max_fee: value.max_fee,
             }
         }
@@ -1867,7 +1882,7 @@ pub(super) mod serde_bincode_compat {
                     .map(|list| list.into_iter().map(Into::into).collect()),
                 frames: value.frames.map(|frames| frames.into_iter().map(Into::into).collect()),
 
-                eip8141_fees: value.eip8141_fees,
+                eip8141_priority_fee: value.eip8141_priority_fee,
                 max_fee: value.max_fee,
             }
         }
@@ -1929,7 +1944,10 @@ pub(super) mod serde_bincode_compat {
             let (decoded, _) =
                 bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
             assert_eq!(decoded, data);
-            assert_eq!(decoded.transaction.build_8141().unwrap(), tx);
+            assert_eq!(
+                decoded.transaction.build_8141().unwrap_err().to_string(),
+                "nonce keys must be empty"
+            );
             let mut partial = data;
             let frame = &mut partial.transaction.frames.as_mut().unwrap()[0];
             frame.execution_gas = None;

@@ -9,18 +9,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 // that do not fit those fields are normalized to the canonical top-level JSON fields.
 impl Serialize for super::TransactionRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(fees) = self.eip8141_fees.as_ref().filter(|_| serializer.is_human_readable())
+        let Some(priority) = self.eip8141_priority_fee.filter(|_| serializer.is_human_readable())
         else {
             return Self::serialize(self, serializer);
         };
 
         FrameFeeRequest {
             fields: RequestFields(self),
-            max_fee: self.max_fee.is_none().then_some(fees.max_fee),
-            max_priority_fee_per_gas: self
-                .max_priority_fee_per_gas
-                .is_none()
-                .then_some(fees.max_priority_fee_per_gas),
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas.is_none().then_some(priority),
         }
         .serialize(serializer)
     }
@@ -39,8 +35,6 @@ impl Serialize for RequestFields<'_> {
 struct FrameFeeRequest<'a> {
     #[serde(flatten)]
     fields: RequestFields<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_fee: Option<U256>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_priority_fee_per_gas: Option<U256>,
 }
@@ -73,16 +67,16 @@ impl<'de> serde::de::Visitor<'de> for RequestVisitor {
                 RequestMap { map, wide_priority: &mut wide_priority, priority_field: false },
             ))?;
         if let Some(max_priority_fee_per_gas) = wide_priority {
-            if request.max_fee.is_none() && request.frames.is_none() && request.nonce_keys.is_none()
+            if request.transaction_type != Some(6)
+                && request.max_fee.is_none()
+                && request.frames.is_none()
+                && request.nonce_keys.is_none()
             {
                 return Err(serde::de::Error::custom(
                     "maxPriorityFeePerGas exceeds u128 for an ordinary transaction",
                 ));
             }
-            let max_fee =
-                request.max_fee.ok_or_else(|| serde::de::Error::missing_field("maxFee"))?;
-            request.eip8141_fees =
-                Some(alloy_eips::eip8141::TransactionFees { max_fee, max_priority_fee_per_gas });
+            request.eip8141_priority_fee = Some(max_priority_fee_per_gas);
         }
         Ok(request)
     }
@@ -252,8 +246,10 @@ mod tests {
 
         let mut stored_fees = request.clone();
         stored_fees.max_fee = None;
-        assert_eq!(serde_json::to_value(&stored_fees).unwrap(), json);
-        assert_eq!(stored_fees.build_8141().unwrap(), tx);
+        let partial = serde_json::to_value(&stored_fees).unwrap();
+        assert!(partial.get("maxFee").is_none());
+        assert_eq!(partial["maxPriorityFeePerGas"], serde_json::to_value(U256::MAX).unwrap());
+        assert_eq!(stored_fees.build_8141().unwrap_err().to_string(), "max_fee");
 
         let mut edited = request;
         edited.max_fee = Some(U256::ONE);
@@ -265,7 +261,9 @@ mod tests {
         assert_eq!(edited.build_8141().unwrap().fees.max_fee, U256::ONE);
         let mut missing_budget = json;
         missing_budget.as_object_mut().unwrap().remove("maxFee");
-        assert!(serde_json::from_value::<TransactionRequest>(missing_budget).is_err());
+        let partial: TransactionRequest = serde_json::from_value(missing_budget).unwrap();
+        assert_eq!(partial.frame_priority_fee(), Some(U256::MAX));
+        assert!(partial.max_fee.is_none());
     }
 
     #[test]
@@ -282,6 +280,12 @@ mod tests {
             assert!(json.get("fees").is_none());
             let decoded: TransactionRequest = serde_json::from_value(json).unwrap();
             assert_eq!(decoded.build_8141().unwrap(), tx);
+            for mut partial in [json!({"type":"0x6"}), json!({"frames":[]})] {
+                partial["maxPriorityFeePerGas"] = serde_json::to_value(priority).unwrap();
+                let request: TransactionRequest = serde_json::from_value(partial).unwrap();
+                assert_eq!(request.frame_priority_fee(), Some(priority));
+                assert!(request.max_fee.is_none());
+            }
         }
 
         let request: TransactionRequest = serde_json::from_value(json!({
@@ -304,7 +308,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(request.max_priority_fee_per_gas, Some(u128::MAX));
-        assert!(request.eip8141_fees.is_none());
+        assert!(request.eip8141_priority_fee.is_none());
         assert_eq!(
             serde_json::to_value(&request).unwrap()["maxPriorityFeePerGas"],
             "0xffffffffffffffffffffffffffffffff"
@@ -353,7 +357,7 @@ mod tests {
         ] {
             let request: TransactionRequest = serde_json::from_str(&raw).unwrap();
             assert_eq!(request.max_priority_fee_per_gas, None);
-            assert_eq!(request.eip8141_fees.as_ref().unwrap().max_priority_fee_per_gas, U256::MAX);
+            assert_eq!(request.frame_priority_fee(), Some(U256::MAX));
             assert_eq!(
                 serde_json::from_slice::<TransactionRequest>(raw.as_bytes()).unwrap(),
                 request
@@ -375,7 +379,7 @@ mod tests {
             let raw = alloc::format!(r#"{{"maxPriorityFeePerGas":{raw}}}"#);
             let request: TransactionRequest = serde_json::from_str(&raw).unwrap();
             assert_eq!(request.max_priority_fee_per_gas, priority);
-            assert!(request.eip8141_fees.is_none());
+            assert!(request.eip8141_priority_fee.is_none());
         }
         for raw in [
             r#"{"maxFee":"0x1","maxPriorityFeePerGas":"0x100000000000000000000000000000000","maxPriorityFeePerGas":null}"#,

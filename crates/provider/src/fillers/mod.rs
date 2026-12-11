@@ -45,6 +45,9 @@ pub use gas::{
 
 mod join_fill;
 pub use join_fill::JoinFill;
+
+mod frame;
+pub use frame::FrameGasFiller;
 use tracing::error;
 
 #[cfg(feature = "pubsub")]
@@ -72,8 +75,10 @@ use std::marker::PhantomData;
 
 /// The recommended filler, a preconfigured set of layers handling gas estimation, nonce
 /// management, and chain-id fetching.
-pub type RecommendedFiller =
-    JoinFill<JoinFill<JoinFill<Identity, GasFiller>, NonceFiller>, ChainIdFiller>;
+pub type RecommendedFiller = JoinFill<
+    FrameGasFiller,
+    JoinFill<JoinFill<JoinFill<Identity, GasFiller>, NonceFiller>, ChainIdFiller>,
+>;
 
 /// Error type for failures in the `fill_envelope` function.
 #[derive(Debug, thiserror::Error)]
@@ -930,8 +935,10 @@ pub trait RecommendedFillers: Network {
 }
 
 impl RecommendedFillers for Ethereum {
-    type RecommendedFillers =
-        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>;
+    type RecommendedFillers = JoinFill<
+        FrameGasFiller,
+        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>,
+    >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {
         Default::default()
@@ -939,8 +946,10 @@ impl RecommendedFillers for Ethereum {
 }
 
 impl RecommendedFillers for AnyNetwork {
-    type RecommendedFillers =
-        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>;
+    type RecommendedFillers = JoinFill<
+        FrameGasFiller,
+        JoinFill<GasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>,
+    >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {
         Default::default()
