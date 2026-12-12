@@ -100,9 +100,9 @@ mod tests {
     use super::*;
     use alloy_eips::eip8141::{
         LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
-        P256_SIGNATURE_LENGTH, P256_VERIFIER, SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
     };
-    use alloy_primitives::Address;
+    use alloy_primitives::{address, Address};
 
     #[cfg(feature = "serde")]
     use serde_json::json;
@@ -129,7 +129,7 @@ mod tests {
     fn proof_placeholders_preserve_witnesses_and_report_missing_bytes() {
         for (target, length) in [
             (SECP256K1_VERIFIER, SECP256K1_SIGNATURE_LENGTH),
-            (P256_VERIFIER, P256_SIGNATURE_LENGTH),
+            (address!("00000000000000000000000000000000000081a2"), 0),
             (LEANSPHINCS_VERIFIER, LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH),
             (Address::repeat_byte(7), 0),
         ] {
