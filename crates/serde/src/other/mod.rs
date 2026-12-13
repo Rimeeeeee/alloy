@@ -210,6 +210,15 @@ where
     }
 }
 
+impl<T, U> AsMut<U> for WithOtherFields<T>
+where
+    T: AsMut<U>,
+{
+    fn as_mut(&mut self) -> &mut U {
+        self.inner.as_mut()
+    }
+}
+
 impl<T> WithOtherFields<T> {
     /// Creates a new [`WithOtherFields`] instance.
     pub fn new(inner: T) -> Self {
