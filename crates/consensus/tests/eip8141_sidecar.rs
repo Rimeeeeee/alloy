@@ -2,10 +2,11 @@
 
 use alloy_consensus::{
     transaction::{
-        eip8141::CachedFrameTransaction, PooledTransaction, PooledTransactionWithSidecarVariant,
-        TxEip8141Variant, TxEip8141WithSidecar, TxHashRef,
+        eip8141::CachedFrameTransaction, Either, PooledTransaction,
+        PooledTransactionWithSidecarVariant, Recovered, TxEip8141Variant, TxEip8141WithSidecar,
+        TxHashRef,
     },
-    TxEip8141, TxEnvelope,
+    Extended, TxEip8141, TxEnvelope,
 };
 use alloy_eips::{
     eip2718::{Decodable2718, Encodable2718},
@@ -13,8 +14,9 @@ use alloy_eips::{
     eip7594::{BlobTransactionSidecarEip7594, Decodable7594, CELLS_PER_EXT_BLOB},
     eip8141::{Frame, FRAME_TX_TYPE},
 };
-use alloy_primitives::{keccak256, Sealable, B256};
+use alloy_primitives::{keccak256, Address, Sealable, B256};
 use alloy_rlp::{Decodable, Encodable, Header};
+use std::borrow::Cow;
 
 type Sidecar = BlobTransactionSidecarEip7594;
 type Variant = TxEip8141Variant<Sidecar>;
@@ -60,6 +62,14 @@ fn sidecar_rlp_and_typed_roundtrip() {
 
 #[test]
 fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
+    fn assert_hashes<T: Encodable2718>(tx: T, identity: B256, commitment: B256) {
+        assert_eq!(tx.canonical_hash(), identity);
+        assert_eq!(tx.trie_hash(), commitment);
+        let sealed = Encodable2718::seal(tx);
+        assert_eq!(sealed.hash(), identity);
+        assert_eq!(sealed.canonical_hash(), identity);
+        assert_eq!(sealed.trie_hash(), commitment);
+    }
     for has_sidecar in [false, true] {
         let mut tx = transaction();
         if !has_sidecar {
@@ -69,9 +79,18 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
         let identity = tx.tx_hash();
         let commitment = keccak256(tx.encoded_2718());
         assert_ne!(identity, commitment);
-        assert_eq!(tx.trie_hash(), commitment);
+        assert_hashes(tx.clone(), identity, commitment);
+        assert_hashes(&tx, identity, commitment);
+        assert_hashes(tx.clone().seal_slow(), identity, commitment);
+        assert_hashes(Recovered::new_unchecked(tx.clone(), Address::ZERO), identity, commitment);
+        assert_hashes(Cow::Borrowed(&tx), identity, commitment);
+        assert_hashes(Cow::<'_, TxEip8141>::Owned(tx.clone()), identity, commitment);
+        assert_hashes(Either::<TxEip8141, TxEip8141>::Left(tx.clone()), identity, commitment);
+        assert_hashes(Either::<TxEip8141, TxEip8141>::Right(tx.clone()), identity, commitment);
+        assert_hashes(Extended::<TxEip8141, TxEip8141>::BuiltIn(tx.clone()), identity, commitment);
+        assert_hashes(Extended::<TxEip8141, TxEip8141>::Other(tx.clone()), identity, commitment);
         let block = TxEnvelope::Eip8141(tx.clone().seal_slow());
-        assert_eq!(block.trie_hash(), commitment);
+        assert_hashes(block.clone(), identity, commitment);
         assert_eq!(*block.tx_hash(), identity);
         let (variant, pooled, cross_fork): (
             Variant,
@@ -81,21 +100,19 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
             let wrapped = WithSidecar::new(tx, sidecar());
             assert_eq!(wrapped.hash_slow(), identity);
             assert_eq!(wrapped.trie_hash(), commitment);
-            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), commitment);
+            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), identity);
             (wrapped.clone().into(), wrapped.clone().into(), wrapped.into())
         } else {
             (tx.clone().into(), tx.clone().try_into().unwrap(), tx.try_into().unwrap())
         };
         assert_eq!(variant.hash_slow(), identity);
-        assert_eq!(variant.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(variant.clone()).hash(), commitment);
+        assert_hashes(variant.clone(), identity, commitment);
         let cached = CachedFrameTransaction::from(variant);
         assert_eq!(cached.hash_slow(), identity);
-        assert_eq!(cached.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(cached).hash(), commitment);
+        assert_hashes(cached, identity, commitment);
         assert_eq!(*pooled.tx_hash(), identity);
-        assert_eq!(pooled.trie_hash(), commitment);
-        assert_eq!(cross_fork.trie_hash(), commitment);
+        assert_hashes(pooled, identity, commitment);
+        assert_hashes(cross_fork, identity, commitment);
     }
 }
 

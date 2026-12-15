@@ -497,7 +497,7 @@ impl<T: TransactionTrait> TransactionTrait for Transaction<T> {
 
 impl<T: TransactionTrait + Encodable2718> TransactionResponse for Transaction<T> {
     fn tx_hash(&self) -> B256 {
-        self.inner.frame_transaction().map_or_else(|| self.inner.trie_hash(), |tx| tx.tx_hash())
+        self.inner.canonical_hash()
     }
 
     fn block_hash(&self) -> Option<BlockHash> {
@@ -583,12 +583,12 @@ mod tx_serde {
                 transaction_index: Option<u64>,
                 #[serde(default, with = "alloy_serde::quantity::opt")]
                 block_timestamp: Option<u64>,
-                #[serde(flatten)]
-                gas_price: MaybeGasPrice,
+                #[serde(default, rename = "gasPrice")]
+                gas_price: Option<U256>,
             }
             let mut value = serde_json::Value::deserialize(deserializer)?;
             let metadata: Metadata =
-                serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?;
+                Metadata::deserialize(&value).map_err(serde::de::Error::custom)?;
             if let Some(fields) = value.as_object_mut() {
                 for field in ["blockHash", "blockNumber", "transactionIndex", "blockTimestamp"] {
                     fields.remove(field);
@@ -605,7 +605,7 @@ mod tx_serde {
                 block_number: metadata.block_number,
                 transaction_index: metadata.transaction_index,
                 block_timestamp: metadata.block_timestamp,
-                gas_price: metadata.gas_price,
+                gas_price: MaybeGasPrice { effective_gas_price: metadata.gas_price },
             })
         }
     }
