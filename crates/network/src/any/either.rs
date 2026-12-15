@@ -352,6 +352,13 @@ impl Encodable2718 for AnyTxEnvelope {
             Self::Unknown(inner) => inner.hash,
         }
     }
+
+    fn canonical_hash(&self) -> B256 {
+        match self {
+            Self::Ethereum(tx) => tx.canonical_hash(),
+            Self::Unknown(inner) => inner.hash,
+        }
+    }
 }
 
 impl Decodable2718 for AnyTxEnvelope {

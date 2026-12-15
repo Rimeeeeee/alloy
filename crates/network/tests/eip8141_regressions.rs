@@ -149,6 +149,11 @@ fn generic_conversion_preserves_frames_through_envelopes() {
     assert!(request.from.is_none());
     assert_eq!(request.from(tx.sender).build_8141().unwrap(), tx);
     let hash = tx.tx_hash();
+    assert_eq!(envelope.canonical_hash(), hash);
+    assert_eq!(envelope.trie_hash(), tx.trie_hash());
+    let sealed = Encodable2718::seal(envelope.clone());
+    assert_eq!(sealed.hash(), hash);
+    assert_eq!(sealed.trie_hash(), tx.trie_hash());
     let rpc = alloy_rpc_types_eth::Transaction::from_transaction(
         Recovered::new_unchecked(envelope, tx.sender),
         Default::default(),
