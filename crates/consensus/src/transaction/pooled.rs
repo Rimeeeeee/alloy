@@ -644,7 +644,9 @@ mod tests {
         assert_eq!(pooled, decoded);
         assert!(decoded.as_eip8141().unwrap().sidecar().is_none());
 
-        let pooled: PooledTransaction = TxEip8141WithSidecar::new(tx, eip7594_sidecar()).into();
+        let sidecar = eip7594_sidecar();
+        let tx = TxEip8141 { blob_versioned_hashes: sidecar.versioned_hashes().collect(), ..tx };
+        let pooled: PooledTransaction = TxEip8141WithSidecar::new(tx, sidecar).into();
         let encoded = pooled.encoded_2718();
         let decoded = PooledTransaction::decode_2718(&mut encoded.as_ref()).unwrap();
         assert_eq!(pooled, decoded);
@@ -653,13 +655,15 @@ mod tests {
 
     #[test]
     fn cross_fork_pooled_eip8141_roundtrip() {
+        let sidecar = eip7594_sidecar();
         let tx = TxEip8141 {
             chain_id: 1,
             frames: vec![alloy_eips::eip8141::Frame::default()],
+            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
             ..Default::default()
         };
         let pooled: PooledTransactionWithSidecarVariant =
-            TxEip8141WithSidecar::new(tx, eip7594_sidecar()).into();
+            TxEip8141WithSidecar::new(tx, sidecar).into();
 
         let encoded = pooled.encoded_2718();
         let decoded =

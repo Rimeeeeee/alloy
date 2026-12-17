@@ -628,7 +628,7 @@ impl<T> Sealable for CachedFrameTransaction<T> {
 impl<'a, T: arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a> for CachedFrameTransaction<T> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let mut tx = TxEip8141::arbitrary(u)?;
-        if u.arbitrary()? {
+        if u.arbitrary()? && !tx.blob_versioned_hashes.is_empty() {
             Ok(TxEip8141WithSidecar::new(tx, u.arbitrary()?).into())
         } else {
             // A bare pooled transaction cannot advertise blobs without their sidecar.
@@ -876,6 +876,11 @@ impl<T: Decodable7594> Decodable for TxEip8141WithSidecar<T> {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut fields = Header::decode_bytes(buf, true)?;
         let tx = TxEip8141::decode(&mut fields)?;
+        if tx.blob_versioned_hashes.is_empty() {
+            return Err(alloy_rlp::Error::Custom(
+                "pooled frame transaction with a blob sidecar requires blob hashes",
+            ));
+        }
         let sidecar = T::decode_7594(&mut fields)?;
         if !fields.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
