@@ -707,6 +707,11 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for CachedFrameTra
                 "pooled frame transaction requires a blob sidecar",
             ));
         }
+        if inner.sidecar().is_some() && inner.tx().blob_versioned_hashes.is_empty() {
+            return Err(serde::de::Error::custom(
+                "pooled frame transaction with a blob sidecar requires blob hashes",
+            ));
+        }
         Ok(Self::new(inner))
     }
 }

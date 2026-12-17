@@ -435,6 +435,7 @@ mod tests {
     use super::*;
     use crate::Transaction;
     use alloy_eips::{
+        eip2718::Eip2718Error,
         eip4844::{Blob, Bytes48},
         eip7594::CELLS_PER_EXT_BLOB,
         Decodable2718, Encodable2718,
@@ -651,6 +652,42 @@ mod tests {
         let decoded = PooledTransaction::decode_2718(&mut encoded.as_ref()).unwrap();
         assert_eq!(pooled, decoded);
         assert!(decoded.as_eip8141().unwrap().sidecar().is_some());
+    }
+
+    #[test]
+    fn pooled_eip8141_rejects_sidecar_without_blob_hashes() {
+        let tx = TxEip8141WithSidecar::new(
+            TxEip8141::default(),
+            BlobTransactionSidecarEip7594::default(),
+        );
+        let pooled: PooledTransaction = tx.into();
+        let encoded = pooled.encoded_2718();
+
+        assert!(matches!(
+            PooledTransaction::decode_2718(&mut encoded.as_ref()),
+            Err(Eip2718Error::RlpError(alloy_rlp::Error::Custom(
+                "pooled frame transaction with a blob sidecar requires blob hashes"
+            )))
+        ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn cached_eip8141_serde_rejects_sidecar_without_blob_hashes() {
+        let tx = TxEip8141WithSidecar::new(
+            TxEip8141::default(),
+            BlobTransactionSidecarEip7594::default(),
+        );
+        let cached = CachedFrameTransaction::from(tx);
+        let json = serde_json::to_value(&cached).unwrap();
+
+        let error =
+            serde_json::from_value::<CachedFrameTransaction<BlobTransactionSidecarEip7594>>(json)
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pooled frame transaction with a blob sidecar requires blob hashes"
+        );
     }
 
     #[test]
