@@ -1741,7 +1741,7 @@ pub(super) mod serde_bincode_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EthereumTxEnvelope, TxEip4844};
+    use crate::{EthereumTxEnvelope, SignableTransaction, TxEip4844, TypedTransaction};
     use alloy_eips::eip8141::{
         constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER},
         ApprovalScope, FrameAddress, FrameLimits, FrameMode, TransactionFees,
@@ -1999,6 +1999,7 @@ mod tests {
         );
         assert_eq!(tx.signing_hash_40(), hash);
         assert_eq!(tx.signature_hash(), B256::from_slice(&hash[..32]));
+        assert_eq!(TypedTransaction::from(tx).signature_hash(), B256::from_slice(&hash[..32]));
     }
 
     #[test]
