@@ -123,6 +123,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha3 0.11.0",
  "thiserror 2.0.21",
 ]
 
@@ -270,7 +271,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip7928"
 version = "0.4.14"
-source = "git+https://github.com/Rimeeeeee/eips?rev=925892b784e8488b076ac40934e181999827ff2b#925892b784e8488b076ac40934e181999827ff2b"
+source = "git+https://github.com/Rimeeeeee/eips?rev=67dd18c50a5c8964fdd8b3806b7818294b455249#67dd18c50a5c8964fdd8b3806b7818294b455249"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -284,7 +285,7 @@ dependencies = [
 [[package]]
 name = "alloy-eip8141"
 version = "0.3.0"
-source = "git+https://github.com/Rimeeeeee/eips?rev=925892b784e8488b076ac40934e181999827ff2b#925892b784e8488b076ac40934e181999827ff2b"
+source = "git+https://github.com/Rimeeeeee/eips?rev=67dd18c50a5c8964fdd8b3806b7818294b455249#67dd18c50a5c8964fdd8b3806b7818294b455249"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
