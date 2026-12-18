@@ -343,7 +343,7 @@ impl Expander {
                 Self: #alloy_eips::Encodable2718,
             {
                 fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-                    self.trie_hash().hash(state);
+                    self.canonical_hash().hash(state);
                 }
             }
         }
@@ -577,6 +577,12 @@ impl Expander {
                 fn trie_hash(&self) -> #alloy_primitives::B256 {
                     match self {
                         #(#trie_hash_arms)*
+                    }
+                }
+
+                fn canonical_hash(&self) -> #alloy_primitives::B256 {
+                    match self {
+                        #(Self::#variant_names(tx) => tx.canonical_hash(),)*
                     }
                 }
             }

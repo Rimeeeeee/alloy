@@ -5,6 +5,7 @@ use alloc::{borrow::ToOwned, string::ToString};
 use core::{fmt, mem::size_of};
 
 use alloy_eips::{
+    Decodable2718, Encodable2718, Typed2718,
     eip2718::{Eip2718Error, Eip2718Result, IsTyped2718},
     eip4844::VERSIONED_HASH_VERSION_KZG,
     eip7594::{Decodable7594, Encodable7594, MAX_BLOBS_PER_TX_FUSAKA},
@@ -12,22 +13,21 @@ use alloy_eips::{
     eip7702::SignedAuthorization,
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
+        ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode, TransactionFees,
         constants::{
             FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_FLOOR_GAS_PER_BYTE,
             FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST, FRAME_TX_TYPE, MAX_FRAMES,
             TX_VALUE_COST,
         },
-        validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
-        TransactionFees,
+        validate_proof_prefix,
     },
-    Decodable2718, Encodable2718, Typed2718,
 };
 use alloy_primitives::{
-    keccak256, Address, Bytes, ChainId, Keccak256, Sealable, TxKind, B256, U256,
+    Address, B256, Bytes, ChainId, Keccak256, Sealable, TxKind, U256, keccak256,
 };
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 
-use crate::{transaction::delegate_transaction, Transaction};
+use crate::{Transaction, transaction::delegate_transaction};
 
 /// A structural validation error in an EIP-8141 transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -517,6 +517,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
     fn trie_hash(&self) -> B256 {
         self.tx().trie_hash()
     }
+
+    fn canonical_hash(&self) -> B256 {
+        self.tx().tx_hash()
+    }
 }
 
 impl<T: Decodable7594> Decodable for TxEip8141Variant<T> {
@@ -671,6 +675,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for CachedFrameTransaction<T>
 
     fn trie_hash(&self) -> B256 {
         self.inner.trie_hash()
+    }
+
+    fn canonical_hash(&self) -> B256 {
+        self.inner.canonical_hash()
     }
 }
 
@@ -857,6 +865,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
 
     fn trie_hash(&self) -> B256 {
         self.tx.trie_hash()
+    }
+
+    fn canonical_hash(&self) -> B256 {
+        self.tx.tx_hash()
     }
 }
 
@@ -1315,6 +1327,10 @@ impl Encodable2718 for TxEip8141 {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         self.eip2718_encode(out);
     }
+
+    fn canonical_hash(&self) -> B256 {
+        self.tx_hash()
+    }
 }
 
 impl Decodable2718 for TxEip8141 {
@@ -1599,7 +1615,7 @@ const fn validate_execution_gas(execution: u64) -> Result<(), TxEip8141Validatio
 pub(super) mod serde_bincode_compat {
     use alloc::{borrow::Cow, vec::Vec};
     use alloy_eips::eip8141::{Frame, TransactionFees};
-    use alloy_primitives::{Address, ChainId, B256, U256};
+    use alloy_primitives::{Address, B256, ChainId, U256};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
 
@@ -1607,7 +1623,7 @@ pub(super) mod serde_bincode_compat {
     ///
     /// Intended to use with the [`serde_with::serde_as`] macro in the following way:
     /// ```rust
-    /// use alloy_consensus::{serde_bincode_compat, TxEip8141};
+    /// use alloy_consensus::{TxEip8141, serde_bincode_compat};
     /// use serde::{Deserialize, Serialize};
     /// use serde_with::serde_as;
     ///
@@ -1683,7 +1699,7 @@ pub(super) mod serde_bincode_compat {
         use serde::{Deserialize, Serialize};
         use serde_with::serde_as;
 
-        use super::super::{serde_bincode_compat, TxEip8141};
+        use super::super::{TxEip8141, serde_bincode_compat};
 
         #[test]
         fn test_tx_eip8141_bincode_roundtrip() {
@@ -1714,8 +1730,8 @@ mod tests {
     use super::*;
     use crate::{EthereumTxEnvelope, TxEip4844};
     use alloy_eips::eip8141::{
-        constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER},
         ApprovalScope, FrameAddress, FrameLimits, FrameMode, TransactionFees,
+        constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER},
     };
     use alloy_primitives::{Address, Bytes, U256};
 
@@ -2132,12 +2148,12 @@ mod upstream_tests {
     use super::*;
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
-        eip8141::{FrameAddress, EXPIRY_VERIFIER},
+        eip8141::{EXPIRY_VERIFIER, FrameAddress},
     };
 
     use alloy_primitives::hex;
     use arbitrary::{Arbitrary, Unstructured};
-    use rand::{rngs::StdRng, RngCore, SeedableRng};
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
 
     fn valid_tx() -> TxEip8141 {
         TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }

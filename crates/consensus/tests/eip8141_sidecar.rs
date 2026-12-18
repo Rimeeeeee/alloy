@@ -1,19 +1,19 @@
 //! Bogota frame sidecar wire formats, canonical trie commitments, and JSON compatibility.
 
 use alloy_consensus::{
-    transaction::{
-        eip8141::CachedFrameTransaction, PooledTransaction, PooledTransactionWithSidecarVariant,
-        TxEip8141Variant, TxEip8141WithSidecar, TxHashRef,
-    },
     TxEip8141, TxEnvelope,
+    transaction::{
+        PooledTransaction, PooledTransactionWithSidecarVariant, TxEip8141Variant,
+        TxEip8141WithSidecar, TxHashRef, eip8141::CachedFrameTransaction,
+    },
 };
 use alloy_eips::{
     eip2718::{Decodable2718, Encodable2718},
     eip4844::{Blob, Bytes48},
-    eip7594::{BlobTransactionSidecarEip7594, Decodable7594, CELLS_PER_EXT_BLOB},
-    eip8141::{Frame, FRAME_TX_TYPE},
+    eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB, Decodable7594},
+    eip8141::{FRAME_TX_TYPE, Frame},
 };
-use alloy_primitives::{keccak256, Sealable, B256};
+use alloy_primitives::{B256, Sealable, keccak256};
 use alloy_rlp::{Decodable, Encodable, Header};
 
 type Sidecar = BlobTransactionSidecarEip7594;
@@ -69,10 +69,12 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
         let identity = tx.tx_hash();
         let commitment = keccak256(tx.encoded_2718());
         assert_ne!(identity, commitment);
+        assert_eq!(tx.canonical_hash(), identity);
         assert_eq!(tx.trie_hash(), commitment);
         let block = TxEnvelope::Eip8141(tx.clone().seal_slow());
         assert_eq!(block.trie_hash(), commitment);
         assert_eq!(*block.tx_hash(), identity);
+        assert_eq!(block.canonical_hash(), identity);
         let (variant, pooled, cross_fork): (
             Variant,
             PooledTransaction,
@@ -80,20 +82,24 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
         ) = if has_sidecar {
             let wrapped = WithSidecar::new(tx, sidecar());
             assert_eq!(wrapped.hash_slow(), identity);
+            assert_eq!(wrapped.canonical_hash(), identity);
             assert_eq!(wrapped.trie_hash(), commitment);
-            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), commitment);
+            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), identity);
             (wrapped.clone().into(), wrapped.clone().into(), wrapped.into())
         } else {
             (tx.clone().into(), tx.clone().try_into().unwrap(), tx.try_into().unwrap())
         };
         assert_eq!(variant.hash_slow(), identity);
+        assert_eq!(variant.canonical_hash(), identity);
         assert_eq!(variant.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(variant.clone()).hash(), commitment);
+        assert_eq!(Encodable2718::seal(variant.clone()).hash(), identity);
         let cached = CachedFrameTransaction::from(variant);
         assert_eq!(cached.hash_slow(), identity);
+        assert_eq!(cached.canonical_hash(), identity);
         assert_eq!(cached.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(cached).hash(), commitment);
+        assert_eq!(Encodable2718::seal(cached).hash(), identity);
         assert_eq!(*pooled.tx_hash(), identity);
+        assert_eq!(pooled.canonical_hash(), identity);
         assert_eq!(pooled.trie_hash(), commitment);
         assert_eq!(cross_fork.trie_hash(), commitment);
     }

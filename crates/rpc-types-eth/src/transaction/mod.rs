@@ -6,12 +6,12 @@ use alloy_consensus::{
 };
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network_primitives::TransactionResponse;
-use alloy_primitives::{Address, BlockHash, Bytes, ChainId, TxKind, B256, U256};
+use alloy_primitives::{Address, B256, BlockHash, Bytes, ChainId, TxKind, U256};
 
 use alloy_consensus::transaction::Recovered;
 pub use alloy_consensus::{
-    transaction::TransactionInfo, BlobTransactionSidecar, BlobTransactionSidecarEip7594, Receipt,
-    ReceiptEnvelope, ReceiptWithBloom, Transaction as TransactionTrait,
+    BlobTransactionSidecar, BlobTransactionSidecarEip7594, Receipt, ReceiptEnvelope,
+    ReceiptWithBloom, Transaction as TransactionTrait, transaction::TransactionInfo,
 };
 pub use alloy_consensus_any::AnyReceiptEnvelope;
 pub use alloy_eips::{
@@ -497,7 +497,7 @@ impl<T: TransactionTrait> TransactionTrait for Transaction<T> {
 
 impl<T: TransactionTrait + Encodable2718> TransactionResponse for Transaction<T> {
     fn tx_hash(&self) -> B256 {
-        self.inner.frame_transaction().map_or_else(|| self.inner.trie_hash(), |tx| tx.tx_hash())
+        self.inner.canonical_hash()
     }
 
     fn block_hash(&self) -> Option<BlockHash> {
@@ -684,6 +684,8 @@ mod tests {
         tx.fees.max_fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(tx.gas_limit());
         tx.fees.max_priority_fee_per_gas = U256::MAX;
         let expected = tx.effective_gas_price_u256(Some(1));
+        let expected_hash = tx.tx_hash();
+        assert_ne!(tx.trie_hash(), expected_hash);
         assert_eq!(tx.effective_tip_per_gas(1), Some(u128::MAX));
         let rpc = Transaction::from_transaction(
             Recovered::new_unchecked(tx, Address::ZERO),
@@ -692,6 +694,7 @@ mod tests {
         assert_eq!(rpc.effective_gas_price, Some(expected));
         assert_eq!(expected, U256::from(u128::MAX) + U256::from(1));
         assert_eq!(rpc.effective_tip_per_gas(1), Some(u128::MAX));
+        assert_eq!(rpc.tx_hash(), expected_hash);
     }
 
     #[test]

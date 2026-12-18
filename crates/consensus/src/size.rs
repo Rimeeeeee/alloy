@@ -1,12 +1,12 @@
 //! Trait for calculating a heuristic for the in-memory size of a struct.
 
 use crate::{
-    transaction::TxEip4844Sidecar, EthereumTxEnvelope, Header, Receipt, TxEip1559, TxEip2930,
-    TxEip4844, TxEip4844Variant, TxEip4844WithSidecar, TxEip7702, TxEip8141, TxLegacy, TxType,
+    EthereumTxEnvelope, Header, Receipt, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant,
+    TxEip4844WithSidecar, TxEip7702, TxEip8141, TxLegacy, TxType, transaction::TxEip4844Sidecar,
 };
 use alloc::vec::Vec;
 use alloy_eips::eip4895::Withdrawals;
-use alloy_primitives::{LogData, Signature, TxHash, B256};
+use alloy_primitives::{B256, LogData, Signature, TxHash};
 
 /// Trait for calculating a heuristic for the in-memory size of a struct.
 #[auto_impl::auto_impl(&, Arc, Box)]
@@ -89,15 +89,18 @@ impl<T: InMemorySize> InMemorySize for alloy_primitives::Log<T> {
 }
 
 impl<T: InMemorySize> InMemorySize for EthereumTxEnvelope<T> {
+    /// Returns the inline size of the envelope, which is sized for its largest variant, plus the
+    /// heap memory of the contained transaction.
     fn size(&self) -> usize {
-        match self {
-            Self::Legacy(tx) => tx.size(),
-            Self::Eip2930(tx) => tx.size(),
-            Self::Eip1559(tx) => tx.size(),
-            Self::Eip4844(tx) => tx.size(),
-            Self::Eip7702(tx) => tx.size(),
-            Self::Eip8141(tx) => tx.inner().size(),
-        }
+        let (size, inline) = match self {
+            Self::Legacy(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip2930(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip1559(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip4844(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip7702(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip8141(tx) => (tx.inner().size(), core::mem::size_of_val(tx.inner())),
+        };
+        core::mem::size_of::<Self>() + size.saturating_sub(inline)
     }
 }
 
@@ -136,6 +139,7 @@ impl InMemorySize for u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Signed;
 
     // ensures we don't have any recursion in the `InMemorySize` impls
     #[test]
@@ -150,5 +154,43 @@ mod tests {
         assert_no_recursion::<TxEip7702>();
         assert_no_recursion::<TxEip8141>();
         assert_no_recursion::<TxEip4844>();
+    }
+
+    #[test]
+    fn envelope_size_is_inline_size_plus_heap() {
+        type Envelope = EthereumTxEnvelope<TxEip4844>;
+        let inline = core::mem::size_of::<Envelope>();
+        let sig = Signature::test_signature();
+
+        let legacy = |input: usize| {
+            let tx = TxLegacy { input: vec![0u8; input].into(), ..Default::default() };
+            Envelope::Legacy(Signed::new_unhashed(tx, sig))
+        };
+        assert_eq!(legacy(0).size(), inline);
+        assert_eq!(legacy(100).size(), inline + 100);
+
+        let eip1559 = |input: usize| {
+            let tx = TxEip1559 { input: vec![0u8; input].into(), ..Default::default() };
+            Envelope::Eip1559(Signed::new_unhashed(tx, sig))
+        };
+        assert_eq!(eip1559(0).size(), inline);
+        assert_eq!(eip1559(100).size(), inline + 100);
+
+        let eip4844 = TxEip4844 { input: vec![0u8; 10].into(), ..Default::default() };
+
+        let with_sidecar =
+            EthereumTxEnvelope::<TxEip4844WithSidecar>::Eip4844(Signed::new_unhashed(
+                TxEip4844WithSidecar::from_tx_and_sidecar(eip4844.clone(), Default::default()),
+                sig,
+            ));
+        let inline = core::mem::size_of::<EthereumTxEnvelope<TxEip4844WithSidecar>>();
+        assert_eq!(with_sidecar.size(), inline + 10);
+
+        let variant = EthereumTxEnvelope::<TxEip4844Variant>::Eip4844(Signed::new_unhashed(
+            TxEip4844Variant::TxEip4844(eip4844),
+            sig,
+        ));
+        let inline = core::mem::size_of::<EthereumTxEnvelope<TxEip4844Variant>>();
+        assert_eq!(variant.size(), inline + 10);
     }
 }

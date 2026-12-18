@@ -1,12 +1,12 @@
 use super::delegate_transaction;
 use crate::{UnknownTxEnvelope, UnknownTypedTransaction};
 use alloy_consensus::{
-    error::ValueError, transaction::Either, SignableTransaction, Signed,
-    Transaction as TransactionTrait, TxEip1559, TxEip2930, TxEip4844Variant, TxEip7702, TxEnvelope,
-    TxLegacy, Typed2718, TypedTransaction,
+    SignableTransaction, Signed, Transaction as TransactionTrait, TxEip1559, TxEip2930,
+    TxEip4844Variant, TxEip7702, TxEnvelope, TxLegacy, Typed2718, TypedTransaction,
+    error::ValueError, transaction::Either,
 };
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
-use alloy_primitives::{bytes::BufMut, ChainId, Signature, B256};
+use alloy_primitives::{B256, ChainId, Signature, bytes::BufMut};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_serde::WithOtherFields;
 
@@ -352,6 +352,13 @@ impl Encodable2718 for AnyTxEnvelope {
             Self::Unknown(inner) => inner.hash,
         }
     }
+
+    fn canonical_hash(&self) -> B256 {
+        match self {
+            Self::Ethereum(tx) => tx.canonical_hash(),
+            Self::Unknown(inner) => inner.hash,
+        }
+    }
 }
 
 impl Decodable2718 for AnyTxEnvelope {
@@ -407,6 +414,7 @@ mod tests {
 
     #[test]
     fn signed_eip8141_transaction_converts_to_sealed_envelope() {
+        let identity = alloy_consensus::TxEip8141::default().tx_hash();
         let tx = AnyTypedTransaction::Ethereum(TypedTransaction::Eip8141(
             alloy_consensus::TxEip8141::default(),
         ));
@@ -417,6 +425,10 @@ mod tests {
 
         let envelope: AnyTxEnvelope = tx.into_signed(sig).into();
         assert!(matches!(envelope, AnyTxEnvelope::Ethereum(TxEnvelope::Eip8141(_))));
+        assert_eq!(envelope.canonical_hash(), identity);
+        assert_ne!(envelope.trie_hash(), identity);
+        assert_eq!(envelope.seal().hash(), identity);
+        assert_eq!(unknown_envelope().canonical_hash(), B256::ZERO);
     }
 
     #[test]
