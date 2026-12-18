@@ -2319,7 +2319,7 @@ mod upstream_tests {
         data[0] = 1;
         tx.frames[0] = Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() };
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 12_000 + 175 * 64);
+        assert_eq!(tx.gas_limit(), 9_000 + 175 * 64);
     }
 
     #[test]
@@ -2813,7 +2813,7 @@ mod upstream_tests {
         assert_eq!(tx.validate(), Err(Error::ReservedFlags { index: 1, flags: 16 }));
         tx.frames[1].flags = 0;
         // The execution cap is checked after all frame fields and budgets.
-        assert_eq!(tx.validate(), Err(Error::ExecutionGasLimit(MAX_TX_GAS_LIMIT_OSAKA + 12_950)));
+        assert_eq!(tx.validate(), Err(Error::ExecutionGasLimit(MAX_TX_GAS_LIMIT_OSAKA + 9_950)));
         tx.frames[0].limits.execution = 0;
         assert_eq!(tx.validate(), Ok(()));
     }
@@ -2822,7 +2822,7 @@ mod upstream_tests {
     fn validates_gas_boundaries() {
         use TxEip8141ValidationError as Error;
         let mut tx = valid_tx();
-        tx.frames[0].limits.execution = MAX_TX_GAS_LIMIT_OSAKA - 12_475;
+        tx.frames[0].limits.execution = MAX_TX_GAS_LIMIT_OSAKA - 9_475;
         assert_eq!(tx.gas_limits().execution, MAX_TX_GAS_LIMIT_OSAKA);
         assert_eq!(tx.validate(), Ok(()));
         tx.frames[0].limits.execution += 1;
@@ -2845,8 +2845,8 @@ mod upstream_tests {
             0,
             Frame { mode: FrameMode::Proof, data: vec![3; 64 + 65].into(), ..Default::default() },
         );
-        let fixed = 12_000 + 2 * 475;
-        let floor = 12_000 + 153 * 64;
+        let fixed = 9_000 + 2 * 475;
+        let floor = 9_000 + 153 * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
@@ -2860,12 +2860,12 @@ mod upstream_tests {
         let mut tx = valid_tx();
         tx.frames[0].mode = FrameMode::Sender;
         tx.frames[0].value = U256::from(1);
-        for (target, expected) in [(FrameAddress::default(), 12_576), (tx.sender.into(), 13_856)] {
+        for (target, expected) in [(FrameAddress::default(), 9_576), (tx.sender.into(), 10_856)] {
             tx.frames[0].target = target;
             assert_eq!(tx.gas_limit(), expected);
         }
         tx.frames[0].target = Address::repeat_byte(1).into();
-        assert_eq!(tx.gas_limit(), 18_475);
+        assert_eq!(tx.gas_limit(), 15_475);
     }
     #[test]
     fn reserved_nonce_list_is_mandatory_and_empty() {
