@@ -411,8 +411,8 @@ mod tests {
 
     #[test]
     fn unsigned_frame_requests_preserve_claims_and_reject_the_removed_signature_list() {
-        let mut data = vec![0u8; 64];
-        data[0] = 1;
+        let mut data = vec![0u8; 66];
+        data[..3].copy_from_slice(&[32, 32, 1]);
         let request: TransactionRequest = serde_json::from_value(json!({
             "type":"0x6", "from":Address::repeat_byte(0x11), "chainId":"0x1", "nonce":"0x0", "nonceKeys":[],
             "frames":[{"mode":"0x3", "target":alloy_eips::eip8141::SECP256K1_VERIFIER,

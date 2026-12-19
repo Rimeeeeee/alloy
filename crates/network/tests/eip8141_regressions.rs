@@ -140,7 +140,7 @@ fn generic_conversion_preserves_frames_through_envelopes() {
         Frame {
             mode: FrameMode::Proof,
             target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
-            data: [vec![1; 32], vec![0; 32], vec![3; 65]].concat().into(),
+            data: [&[32, 32][..], &[1; 32], &[0; 32], &[3; 65]].concat().into(),
             ..Default::default()
         },
     );

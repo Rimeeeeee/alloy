@@ -494,6 +494,17 @@ impl<Eip4844: SignableTransaction<Signature>> SignableTransaction<Signature>
             Self::Eip8141(tx) => tx.payload_len_for_signature(),
         }
     }
+
+    fn signature_hash(&self) -> TxHash {
+        match self {
+            Self::Legacy(tx) => tx.signature_hash(),
+            Self::Eip2930(tx) => tx.signature_hash(),
+            Self::Eip1559(tx) => tx.signature_hash(),
+            Self::Eip4844(tx) => tx.signature_hash(),
+            Self::Eip7702(tx) => tx.signature_hash(),
+            Self::Eip8141(tx) => tx.signature_hash(),
+        }
+    }
 }
 
 #[cfg(feature = "serde")]
