@@ -22,7 +22,7 @@ use alloy_eips::{
     },
     Decodable2718, Encodable2718, Typed2718,
 };
-use alloy_primitives::{keccak256, Address, Bytes, ChainId, Sealable, TxKind, B256, U256};
+use alloy_primitives::{Address, Bytes, ChainId, Sealable, TxKind, B256, U256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
@@ -480,7 +480,7 @@ impl<T> From<TxEip8141WithSidecar<T>> for TxEip8141Variant<T> {
 
 impl<T> Sealable for TxEip8141Variant<T> {
     fn hash_slow(&self) -> B256 {
-        self.tx().tx_hash()
+        self.tx().trie_hash()
     }
 }
 
@@ -527,7 +527,7 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
     }
 
     fn canonical_hash(&self) -> B256 {
-        self.tx().tx_hash()
+        self.trie_hash()
     }
 }
 
@@ -837,7 +837,7 @@ impl<T> TxEip8141WithSidecar<T> {
 
 impl<T> Sealable for TxEip8141WithSidecar<T> {
     fn hash_slow(&self) -> B256 {
-        self.tx.tx_hash()
+        self.tx.trie_hash()
     }
 }
 
@@ -876,7 +876,7 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
     }
 
     fn canonical_hash(&self) -> B256 {
-        self.tx.tx_hash()
+        self.trie_hash()
     }
 }
 
@@ -1093,11 +1093,9 @@ impl TxEip8141 {
         digest
     }
 
-    /// Calculates the full typed transaction hash used by the protocol.
+    /// User-facing transaction ID. Networking and the trie use the full typed encoding instead.
     pub fn tx_hash(&self) -> B256 {
-        let mut encoded = Vec::with_capacity(self.eip2718_encoded_length());
-        self.eip2718_encode(&mut encoded);
-        keccak256(encoded)
+        self.signature_hash()
     }
 
     /// Returns the first sender frame, if present.
@@ -2011,19 +2009,19 @@ mod tests {
             frames: vec![Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() }],
             ..Default::default()
         };
-        let first = tx.signature_hash();
-        let first_tx = tx.tx_hash();
+        let first = tx.tx_hash();
+        let full_hash = tx.trie_hash();
         let tokens = tx.frame_calldata_tokens();
         let mut data = tx.frames[0].data.to_vec();
         data[66..].fill(0);
         tx.frames[0].data = data.into();
-        assert_eq!(first, tx.signature_hash());
-        assert_ne!(first_tx, tx.tx_hash());
+        assert_eq!(first, tx.tx_hash());
+        assert_ne!(full_hash, tx.trie_hash());
         assert_eq!(tokens, tx.frame_calldata_tokens());
         let mut data = tx.frames[0].data.to_vec();
         data.push(0);
         tx.frames[0].data = data.into();
-        assert_ne!(first, tx.signature_hash());
+        assert_ne!(first, tx.tx_hash());
     }
 
     #[test]
@@ -2917,16 +2915,21 @@ mod upstream_tests {
     }
 
     #[test]
-    fn transaction_identity_uses_full_typed_encoding() {
+    fn transaction_identity_distinguishes_network_and_rpc_hashes() {
+        use crate::transaction::{PooledTransaction, TxHashRef};
+
         let raw = hex!("06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0");
         let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
         let hash = hex!(
             "a6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530355992042c59d285"
         );
         assert_eq!(tx.signing_hash_40(), hash);
-        let full_hash = keccak256(raw);
-        let envelope = crate::TxEnvelope::Eip8141(tx.seal_slow());
+        let full_hash = alloy_primitives::keccak256(raw);
+        let envelope = crate::EthereumTxEnvelope::<crate::TxEip4844>::Eip8141(tx.seal_slow());
         assert_eq!(envelope.trie_hash(), full_hash);
-        assert_eq!(*envelope.tx_hash(), full_hash);
+        assert_eq!(*envelope.tx_hash(), B256::from_slice(&hash[..32]));
+        let pooled = PooledTransaction::try_from(envelope).unwrap();
+        assert_eq!(*pooled.tx_hash(), full_hash);
+        assert_eq!(*PooledTransaction::decode_2718_exact(&raw).unwrap().tx_hash(), full_hash);
     }
 }

@@ -237,8 +237,7 @@ impl<T> TryFrom<EthereumTxEnvelope<TxEip4844WithSidecar<T>>> for PooledTransacti
             EthereumTxEnvelope::Eip4844(tx) => Self::Eip4844(tx),
             EthereumTxEnvelope::Eip7702(tx) => Self::Eip7702(tx),
             EthereumTxEnvelope::Eip8141(tx) => {
-                let (tx, hash) = tx.into_parts();
-                Self::Eip8141(Sealed::new_unchecked(tx.into(), hash))
+                Self::Eip8141(CachedFrameTransaction::from(tx.into_inner()).seal_slow())
             }
         })
     }
@@ -265,8 +264,7 @@ impl<T> TryFrom<EthereumTxEnvelope<TxEip4844>> for PooledTransactionVariant<T> {
             )),
             EthereumTxEnvelope::Eip7702(tx) => Ok(Self::Eip7702(tx)),
             EthereumTxEnvelope::Eip8141(tx) => {
-                let (tx, hash) = tx.into_parts();
-                Ok(Self::Eip8141(Sealed::new_unchecked(tx.into(), hash)))
+                Ok(Self::Eip8141(CachedFrameTransaction::from(tx.into_inner()).seal_slow()))
             }
         }
     }
