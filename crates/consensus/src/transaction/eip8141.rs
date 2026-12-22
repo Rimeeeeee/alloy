@@ -101,7 +101,15 @@ pub enum TxEip8141ValidationError {
     /// The execution reservation exceeds the transaction execution gas cap.
     #[error("execution gas {0} exceeds {MAX_TX_GAS_LIMIT_OSAKA}")]
     ExecutionGasLimit(u64),
+    /// The sum of execution and state reservations exceeds the total transaction gas cap.
+    #[error("total gas {0} exceeds {MAX_TX_TOTAL_GAS_LIMIT}")]
+    TotalGasLimit(u64),
+    /// At least one fee field exceeds the unsigned 128-bit limit.
+    #[error("EIP-8141 fee fields must fit in 128 bits")]
+    FeeOverflow,
 }
+
+const MAX_TX_TOTAL_GAS_LIMIT: u64 = u32::MAX as u64;
 
 static EMPTY_INPUT: Bytes = Bytes::new();
 
@@ -1221,13 +1229,23 @@ impl TxEip8141Ref<'_> {
         if self.nonce == u64::MAX {
             return Err(TxEip8141ValidationError::ExhaustedLegacyNonce);
         }
+        if !self.fees.fits_u128() {
+            return Err(TxEip8141ValidationError::FeeOverflow);
+        }
         validate_blobs(self.blob_versioned_hashes)?;
         validate_proof_prefix(self.frames).map_err(TxEip8141ValidationError::Proof)?;
         validate_frames(self.frames, self.sender)?;
-        validate_execution_gas(
-            self.calculate_execution_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST)
-                .max(self.calculate_calldata_floor()),
-        )
+        let execution = self
+            .calculate_execution_gas_limit_with_token_cost(FRAME_TX_DATA_TOKEN_STANDARD_COST)
+            .max(self.calculate_calldata_floor());
+        if execution > MAX_TX_GAS_LIMIT_OSAKA {
+            return Err(TxEip8141ValidationError::ExecutionGasLimit(execution));
+        }
+        let total = execution.saturating_add(self.total_frame_state_gas_limit());
+        if total > MAX_TX_TOTAL_GAS_LIMIT {
+            return Err(TxEip8141ValidationError::TotalGasLimit(total));
+        }
+        Ok(())
     }
 
     /// Returns the sum of all frame gas limits.
@@ -1622,13 +1640,6 @@ fn checked_frame_gas(total: u64, limits: FrameLimits) -> Result<u64, TxEip8141Va
         .checked_add(limits.execution)
         .and_then(|gas| gas.checked_add(limits.state))
         .ok_or(TxEip8141ValidationError::FrameGasOverflow)
-}
-
-const fn validate_execution_gas(execution: u64) -> Result<(), TxEip8141ValidationError> {
-    if execution > MAX_TX_GAS_LIMIT_OSAKA {
-        return Err(TxEip8141ValidationError::ExecutionGasLimit(execution));
-    }
-    Ok(())
 }
 
 /// Bincode-compatible [`TxEip8141`] serde implementation.
@@ -2348,11 +2359,11 @@ mod upstream_tests {
         data[..3].copy_from_slice(&[32, 32, 1]);
         tx.frames[0] = Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() };
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 9_000 + 177 * 64);
+        assert_eq!(tx.gas_limit(), 12_000 + 177 * 64);
         tx.frames[0].target = alloy_eips::eip8141::SECP256K1_VERIFIER.into();
         tx.frames[0].data = Bytes::copy_from_slice(&tx.frames[0].data[..66 + 65]);
         let encoded_len = tx.frames[0].length() as u64;
-        assert_eq!(tx.calculate_calldata_floor(), 9_000 + (encoded_len - 65) * 64 + 65 * 48);
+        assert_eq!(tx.calculate_calldata_floor(), 12_000 + (encoded_len - 65) * 64 + 65 * 48);
     }
 
     #[test]
@@ -2461,7 +2472,7 @@ mod upstream_tests {
         tx.fees.max_priority_fee_per_gas = U256::MAX;
         // A priority product would overflow U256 before the signed budget caps it.
         assert!(tx.fees.max_priority_fee_per_gas.checked_mul(gas).is_none());
-        assert_eq!(tx.validate(), Ok(()));
+        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::FeeOverflow));
         assert_eq!(tx.max_fee_per_gas(), u128::MAX);
         assert_eq!(tx.effective_gas_price(Some(1)), u128::MAX);
         assert_eq!(tx.effective_tip_per_gas(1), Some(u128::MAX));
@@ -2474,7 +2485,7 @@ mod upstream_tests {
     #[test]
     fn fee_estimates_do_not_validate_affordability() {
         let mut tx = valid_tx();
-        tx.fees.max_priority_fee_per_gas = U256::MAX;
+        tx.fees.max_priority_fee_per_gas = U256::from(u128::MAX);
         assert_eq!(tx.effective_gas_price(Some(1)), 0);
         assert_eq!(tx.effective_tip_per_gas(1), None);
         assert_eq!(tx.effective_tip_per_gas(0), Some(0));
@@ -2502,7 +2513,7 @@ mod upstream_tests {
         let gas = U256::from(tx.gas_limit());
         tx.fees.max_fee = U256::MAX;
         tx.fees.max_priority_fee_per_gas = U256::MAX;
-        assert_eq!(tx.validate(), Ok(()));
+        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::FeeOverflow));
         assert_eq!(tx.effective_gas_price(Some(u64::MAX)), u128::MAX);
         assert_eq!(tx.effective_gas_price(None), u128::MAX);
         tx.fees.max_fee = U256::from(100) * gas;
@@ -2618,13 +2629,19 @@ mod upstream_tests {
     }
 
     #[test]
-    fn total_fee_budget_is_independent_of_the_tip_cap() {
-        for max_fee in [U256::ZERO, U256::from(1), U256::MAX] {
+    fn validates_fee_bounds_independently() {
+        let max = U256::from(u128::MAX);
+        for (max_fee, max_priority_fee_per_gas, expected) in [
+            (U256::ZERO, max, Ok(())),
+            (max, max, Ok(())),
+            (max + U256::ONE, max, Err(TxEip8141ValidationError::FeeOverflow)),
+            (max, max + U256::ONE, Err(TxEip8141ValidationError::FeeOverflow)),
+        ] {
             let tx = TxEip8141 {
-                fees: TransactionFees { max_fee, max_priority_fee_per_gas: U256::MAX },
+                fees: TransactionFees { max_fee, max_priority_fee_per_gas },
                 ..valid_tx()
             };
-            assert_eq!(tx.validate(), Ok(()));
+            assert_eq!(tx.validate(), expected);
         }
     }
 
@@ -2847,7 +2864,7 @@ mod upstream_tests {
         assert_eq!(tx.validate(), Err(Error::ReservedFlags { index: 1, flags: 16 }));
         tx.frames[1].flags = 0;
         // The execution cap is checked after all frame fields and budgets.
-        assert_eq!(tx.validate(), Err(Error::ExecutionGasLimit(MAX_TX_GAS_LIMIT_OSAKA + 9_950)));
+        assert_eq!(tx.validate(), Err(Error::ExecutionGasLimit(MAX_TX_GAS_LIMIT_OSAKA + 12_950)));
         tx.frames[0].limits.execution = 0;
         assert_eq!(tx.validate(), Ok(()));
     }
@@ -2856,11 +2873,19 @@ mod upstream_tests {
     fn validates_gas_boundaries() {
         use TxEip8141ValidationError as Error;
         let mut tx = valid_tx();
-        tx.frames[0].limits.execution = MAX_TX_GAS_LIMIT_OSAKA - 9_475;
+        tx.frames[0].limits.execution = MAX_TX_GAS_LIMIT_OSAKA - 12_475;
         assert_eq!(tx.gas_limits().execution, MAX_TX_GAS_LIMIT_OSAKA);
         assert_eq!(tx.validate(), Ok(()));
         tx.frames[0].limits.execution += 1;
         assert_eq!(tx.validate(), Err(Error::ExecutionGasLimit(MAX_TX_GAS_LIMIT_OSAKA + 1)));
+        tx.frames[0].limits = FrameLimits { execution: 0, state: MAX_TX_TOTAL_GAS_LIMIT };
+        let floor = tx.calculate_calldata_floor();
+        tx.frames[0].limits.state = MAX_TX_TOTAL_GAS_LIMIT - floor;
+        assert!(floor > 12_475);
+        assert_eq!(tx.gas_limit(), MAX_TX_TOTAL_GAS_LIMIT);
+        assert_eq!(tx.validate(), Ok(()));
+        tx.frames[0].limits.state += 1;
+        assert_eq!(tx.validate(), Err(Error::TotalGasLimit(MAX_TX_TOTAL_GAS_LIMIT + 1)));
         tx.frames[0].limits = FrameLimits { execution: 1, state: u64::MAX };
         assert_eq!(tx.validate(), Err(Error::FrameGasOverflow));
         tx.frames[0].limits = FrameLimits { execution: 0, state: u64::MAX };
@@ -2883,8 +2908,8 @@ mod upstream_tests {
                 ..Default::default()
             },
         );
-        let fixed = 9_000 + 2 * 475;
-        let floor = 9_000 + 155 * 64;
+        let fixed = 12_000 + 2 * 475;
+        let floor = 12_000 + 155 * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
@@ -2898,12 +2923,12 @@ mod upstream_tests {
         let mut tx = valid_tx();
         tx.frames[0].mode = FrameMode::Sender;
         tx.frames[0].value = U256::from(1);
-        for (target, expected) in [(FrameAddress::default(), 9_576), (tx.sender.into(), 10_856)] {
+        for (target, expected) in [(FrameAddress::default(), 12_576), (tx.sender.into(), 13_856)] {
             tx.frames[0].target = target;
             assert_eq!(tx.gas_limit(), expected);
         }
         tx.frames[0].target = Address::repeat_byte(1).into();
-        assert_eq!(tx.gas_limit(), 15_475);
+        assert_eq!(tx.gas_limit(), 18_475);
     }
     #[test]
     fn reserved_nonce_list_is_mandatory_and_empty() {

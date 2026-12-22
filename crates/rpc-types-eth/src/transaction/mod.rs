@@ -6,12 +6,12 @@ use alloy_consensus::{
 };
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network_primitives::TransactionResponse;
-use alloy_primitives::{Address, B256, BlockHash, Bytes, ChainId, TxKind, U256};
+use alloy_primitives::{Address, BlockHash, Bytes, ChainId, TxKind, B256, U256};
 
 use alloy_consensus::transaction::Recovered;
 pub use alloy_consensus::{
-    BlobTransactionSidecar, BlobTransactionSidecarEip7594, Receipt, ReceiptEnvelope,
-    ReceiptWithBloom, Transaction as TransactionTrait, transaction::TransactionInfo,
+    transaction::TransactionInfo, BlobTransactionSidecar, BlobTransactionSidecarEip7594, Receipt,
+    ReceiptEnvelope, ReceiptWithBloom, Transaction as TransactionTrait,
 };
 pub use alloy_consensus_any::AnyReceiptEnvelope;
 pub use alloy_eips::{
@@ -675,25 +675,22 @@ mod tests {
     #[cfg(feature = "serde")]
     use alloy_primitives::Signature;
     #[test]
-    fn from_transaction_preserves_full_width_frame_fee_estimate() {
+    fn from_transaction_preserves_frame_fee_estimate_and_hash() {
         use alloy_consensus::TxEip8141;
-        use alloy_eips::eip8141::Frame;
-        use alloy_primitives::U256;
+        use alloy_eips::eip8141::{Frame, MAX_FRAME_FEE};
 
         let mut tx = TxEip8141 { frames: vec![Frame::default()], ..Default::default() };
-        tx.fees.max_fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(tx.gas_limit());
-        tx.fees.max_priority_fee_per_gas = U256::MAX;
-        let expected = tx.effective_gas_price_u256(Some(1));
+        tx.fees.max_fee = MAX_FRAME_FEE;
+        tx.fees.max_priority_fee_per_gas = MAX_FRAME_FEE;
+        let expected = MAX_FRAME_FEE / U256::from(tx.gas_limit());
         let expected_hash = tx.tx_hash();
         assert_ne!(tx.trie_hash(), expected_hash);
-        assert_eq!(tx.effective_tip_per_gas(1), Some(u128::MAX));
         let rpc = Transaction::from_transaction(
             Recovered::new_unchecked(tx, Address::ZERO),
             TransactionInfo::default().with_base_fee(1),
         );
         assert_eq!(rpc.effective_gas_price, Some(expected));
-        assert_eq!(expected, U256::from(u128::MAX) + U256::from(1));
-        assert_eq!(rpc.effective_tip_per_gas(1), Some(u128::MAX));
+        assert_eq!(rpc.effective_tip_per_gas(1), Some(expected.to::<u128>() - 1));
         assert_eq!(rpc.tx_hash(), expected_hash);
     }
 
