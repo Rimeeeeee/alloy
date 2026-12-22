@@ -239,10 +239,10 @@ mod tests {
         }
         let decoded: TransactionRequest = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(decoded, request);
-        let rebuilt = decoded.build_8141().unwrap();
-        assert_eq!(rebuilt, tx);
-        let rebuilt_request: TransactionRequest = rebuilt.into();
-        assert_eq!(serde_json::to_value(rebuilt_request).unwrap(), json);
+        assert_eq!(
+            decoded.build_8141().unwrap_err().to_string(),
+            "EIP-8141 fee fields must fit in 128 bits"
+        );
 
         let mut stored_fees = request.clone();
         stored_fees.max_fee = None;
@@ -271,7 +271,10 @@ mod tests {
         for priority in [U256::from(u128::MAX), U256::from(u128::MAX) + U256::ONE, U256::MAX] {
             let tx = TxEip8141 {
                 frames: vec![Frame::default()],
-                fees: TransactionFees { max_fee: U256::MAX, max_priority_fee_per_gas: priority },
+                fees: TransactionFees {
+                    max_fee: U256::from(u128::MAX),
+                    max_priority_fee_per_gas: priority,
+                },
                 ..Default::default()
             };
             let request: TransactionRequest = tx.clone().into();
@@ -279,7 +282,15 @@ mod tests {
             assert_eq!(json["maxPriorityFeePerGas"], serde_json::to_value(priority).unwrap());
             assert!(json.get("fees").is_none());
             let decoded: TransactionRequest = serde_json::from_value(json).unwrap();
-            assert_eq!(decoded.build_8141().unwrap(), tx);
+            let rebuilt = decoded.build_8141();
+            if priority == U256::from(u128::MAX) {
+                assert_eq!(rebuilt.unwrap(), tx);
+            } else {
+                assert_eq!(
+                    rebuilt.unwrap_err().to_string(),
+                    "EIP-8141 fee fields must fit in 128 bits"
+                );
+            }
             for mut partial in [json!({"type":"0x6"}), json!({"frames":[]})] {
                 partial["maxPriorityFeePerGas"] = serde_json::to_value(priority).unwrap();
                 let request: TransactionRequest = serde_json::from_value(partial).unwrap();
@@ -411,8 +422,8 @@ mod tests {
 
     #[test]
     fn unsigned_frame_requests_preserve_claims_and_reject_the_removed_signature_list() {
-        let mut data = vec![0u8; 64];
-        data[0] = 1;
+        let mut data = vec![0u8; 66];
+        data[..3].copy_from_slice(&[32, 32, 1]);
         let request: TransactionRequest = serde_json::from_value(json!({
             "type":"0x6", "from":Address::repeat_byte(0x11), "chainId":"0x1", "nonce":"0x0", "nonceKeys":[],
             "frames":[{"mode":"0x3", "target":alloy_eips::eip8141::SECP256K1_VERIFIER,

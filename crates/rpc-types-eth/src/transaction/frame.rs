@@ -1,7 +1,7 @@
 //! Frame transaction request fields.
 
 use alloy_eips::eip8141::{
-    protocol_proof_length, Frame, FrameAddress, FrameLimits, FrameMode, PROOF_CLAIM_LENGTH,
+    protocol_proof_length, Frame, FrameAddress, FrameLimits, FrameMode, ProofClaim,
 };
 use alloy_primitives::{Bytes, U256};
 
@@ -51,7 +51,9 @@ impl FrameRequest {
     /// Returns the missing witness length for a claim-only protocol proof placeholder.
     /// Returns zero for non-proof frames, contract verifiers, and supplied witnesses.
     pub fn missing_protocol_proof_bytes(&self) -> usize {
-        if self.mode != FrameMode::Proof || self.data.len() != PROOF_CLAIM_LENGTH {
+        if self.mode != FrameMode::Proof
+            || ProofClaim::parse(&self.data).is_none_or(|claim| !claim.proof.is_empty())
+        {
             return 0;
         }
         self.target.address().and_then(protocol_proof_length).unwrap_or_default()
@@ -99,8 +101,8 @@ const fn is_sender(target: &FrameAddress) -> bool {
 mod tests {
     use super::*;
     use alloy_eips::eip8141::{
-        LEANSPHINCS_PUBLIC_KEY_LENGTH, LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER,
-        SECP256K1_SIGNATURE_LENGTH, SECP256K1_VERIFIER,
+        LEANSPHINCS_SIGNATURE_LENGTH, LEANSPHINCS_VERIFIER, SECP256K1_SIGNATURE_LENGTH,
+        SECP256K1_VERIFIER,
     };
     use alloy_primitives::{address, Address};
 
@@ -130,14 +132,17 @@ mod tests {
         for (target, length) in [
             (SECP256K1_VERIFIER, SECP256K1_SIGNATURE_LENGTH),
             (address!("00000000000000000000000000000000000081a2"), 0),
-            (LEANSPHINCS_VERIFIER, LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH),
+            (LEANSPHINCS_VERIFIER, LEANSPHINCS_SIGNATURE_LENGTH),
             (Address::repeat_byte(7), 0),
         ] {
             for supplied in [false, true] {
+                let field_len = if target == LEANSPHINCS_VERIFIER { 40 } else { 32 };
+                let mut data = vec![1; 2 + 2 * field_len + usize::from(supplied) * length];
+                data[..2].fill(field_len as u8);
                 let frame = FrameRequest {
                     mode: FrameMode::Proof,
                     target: target.into(),
-                    data: Bytes::from(vec![1; PROOF_CLAIM_LENGTH + usize::from(supplied) * length]),
+                    data: data.into(),
                     ..Default::default()
                 };
                 let missing = if supplied { 0 } else { length };

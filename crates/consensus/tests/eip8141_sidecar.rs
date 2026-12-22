@@ -66,7 +66,7 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
             tx.blob_versioned_hashes.clear();
         }
         assert_eq!(tx.validate(), Ok(()));
-        let identity = tx.tx_hash();
+        let identity = tx.signature_hash();
         let commitment = keccak256(tx.encoded_2718());
         assert_ne!(identity, commitment);
         assert_eq!(tx.canonical_hash(), identity);
@@ -81,32 +81,30 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
             PooledTransactionWithSidecarVariant,
         ) = if has_sidecar {
             let wrapped = WithSidecar::new(tx, sidecar());
-            assert_eq!(wrapped.hash_slow(), identity);
-            assert_eq!(wrapped.canonical_hash(), identity);
-            assert_eq!(wrapped.trie_hash(), commitment);
-            assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), identity);
+            assert_network_hash(wrapped.clone(), commitment);
             (wrapped.clone().into(), wrapped.clone().into(), wrapped.into())
         } else {
             (tx.clone().into(), tx.clone().try_into().unwrap(), tx.try_into().unwrap())
         };
-        assert_eq!(variant.hash_slow(), identity);
-        assert_eq!(variant.canonical_hash(), identity);
-        assert_eq!(variant.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(variant.clone()).hash(), identity);
-        let cached = CachedFrameTransaction::from(variant);
-        assert_eq!(cached.hash_slow(), identity);
-        assert_eq!(cached.canonical_hash(), identity);
-        assert_eq!(cached.trie_hash(), commitment);
-        assert_eq!(Encodable2718::seal(cached).hash(), identity);
-        assert_eq!(*pooled.tx_hash(), identity);
-        assert_eq!(pooled.canonical_hash(), identity);
+        assert_network_hash(variant.clone(), commitment);
+        assert_network_hash(CachedFrameTransaction::from(variant), commitment);
+        assert_eq!(*pooled.tx_hash(), commitment);
+        assert_eq!(pooled.canonical_hash(), commitment);
         assert_eq!(pooled.trie_hash(), commitment);
+        assert_eq!(*cross_fork.tx_hash(), commitment);
         assert_eq!(cross_fork.trie_hash(), commitment);
     }
 }
 
+fn assert_network_hash(tx: impl Encodable2718 + Sealable, expected: B256) {
+    assert_eq!(tx.hash_slow(), expected);
+    assert_eq!(tx.canonical_hash(), expected);
+    assert_eq!(tx.trie_hash(), expected);
+    assert_eq!(Encodable2718::seal(tx).hash(), expected);
+}
+
 #[test]
-fn clearing_pooled_blobs_preserves_identity_and_trie_commitment() {
+fn clearing_pooled_blobs_preserves_rpc_and_network_hashes() {
     let wrapped = WithSidecar::new(transaction(), sidecar());
     let identity = wrapped.tx.tx_hash();
     let commitment = wrapped.tx.trie_hash();
@@ -114,10 +112,11 @@ fn clearing_pooled_blobs_preserves_identity_and_trie_commitment() {
     let encoded = pooled.encoded_2718();
     pooled.clear_eip7594_blobs();
     assert_ne!(pooled.encoded_2718(), encoded);
-    assert_eq!(*pooled.tx_hash(), identity);
+    assert_eq!(*pooled.tx_hash(), commitment);
     assert_eq!(pooled.trie_hash(), commitment);
     let cached = pooled.as_eip8141().unwrap().inner();
-    assert_eq!(cached.hash_slow(), identity);
+    assert_eq!(cached.tx().tx_hash(), identity);
+    assert_eq!(cached.hash_slow(), commitment);
     assert_eq!(cached.trie_hash(), commitment);
     assert_eq!(cached.clone().into_inner().trie_hash(), commitment);
 }

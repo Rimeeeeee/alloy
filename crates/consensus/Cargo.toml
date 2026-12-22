@@ -58,6 +58,7 @@ auto_impl.workspace = true
 thiserror.workspace = true
 either.workspace = true
 once_cell = { workspace = true, features = ["race", "alloc"] }
+sha3 = { version = "0.11", default-features = false }
 secp256k1 = { workspace = true, optional = true, features = ["recovery", "global-context", "std"] }
 
 [dev-dependencies]

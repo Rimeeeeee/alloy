@@ -2279,6 +2279,8 @@ const fn frame_validation_error(
         Error::ExecutionGasLimit(_) => {
             "EIP-8141 transaction exceeds the EIP-7825 execution gas cap"
         }
+        Error::TotalGasLimit(_) => "EIP-8141 transaction exceeds the EIP-8037 total gas cap",
+        Error::FeeOverflow => "EIP-8141 fee fields must fit in 128 bits",
     }
 }
 

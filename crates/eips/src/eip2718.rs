@@ -285,8 +285,8 @@ pub trait Encodable2718: Typed2718 + Sized + Send + Sync {
 
     /// Returns the envelope's identifying hash.
     ///
-    /// This equals the trie hash except for formats such as EIP-8141, whose transaction ID
-    /// separately commits to the signing hash and proof witnesses.
+    /// EIP-8141 identifies a signed transaction by the first 32 bytes of its signing hash.
+    /// Its pooled representation uses the full trie hash for peer announcements and requests.
     fn canonical_hash(&self) -> B256 {
         self.trie_hash()
     }
