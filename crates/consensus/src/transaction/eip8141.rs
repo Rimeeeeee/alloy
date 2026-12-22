@@ -116,26 +116,34 @@ static EMPTY_INPUT: Bytes = Bytes::new();
 struct SigningFrame<'a>(&'a Frame);
 
 impl<'a> SigningFrame<'a> {
-    fn proof_parts(&self) -> (&'a [u8], &'a [u8]) {
-        self.0.proof().map_or_else(
+    fn flags(&self) -> u8 {
+        // Only the signing preimage may set this bit.
+        const ELIDED_FLAG: u8 = 0x40;
+        self.0.flags | if self.0.mode.is_proof() { ELIDED_FLAG } else { 0 }
+    }
+
+    fn proof_parts(&self) -> (Header, &'a [u8], u32) {
+        // Structural validation rejects a short claim; hashing malformed input must not panic.
+        let (claim, proof) = self.0.proof().map_or_else(
             || self.0.data.split_at(self.0.data.len().min(MIN_PROOF_CLAIM_LENGTH)),
             |claim| (claim.encoded, claim.proof),
-        )
+        );
+        let header = Header { list: false, payload_length: claim.len() + size_of::<u32>() };
+        (header, claim, u32::try_from(proof.len()).unwrap_or(u32::MAX))
     }
+
     fn data_length(&self) -> usize {
         let frame = self.0;
         if frame.mode != FrameMode::Proof {
             return frame.data.length();
         }
-        let (claim, proof) = self.proof_parts();
-        let payload_length = claim.length() + proof.len().length();
-        Header { list: true, payload_length }.length_with_payload()
+        self.proof_parts().0.length_with_payload()
     }
 
     fn payload_length(&self) -> usize {
         let frame = self.0;
         frame.mode.length()
-            + frame.flags.length()
+            + self.flags().length()
             + frame.target.length()
             + frame.limits.length()
             + frame.value.length()
@@ -148,7 +156,7 @@ impl Encodable for SigningFrame<'_> {
         let frame = self.0;
         Header { list: true, payload_length: self.payload_length() }.encode(out);
         frame.mode.encode(out);
-        frame.flags.encode(out);
+        self.flags().encode(out);
         frame.target.encode(out);
         frame.limits.encode(out);
         frame.value.encode(out);
@@ -156,12 +164,10 @@ impl Encodable for SigningFrame<'_> {
             frame.data.encode(out);
             return;
         }
-        // Structural validation rejects a short claim; hashing malformed input must not panic.
-        let (claim, proof) = self.proof_parts();
-        let payload_length = claim.length() + proof.len().length();
-        Header { list: true, payload_length }.encode(out);
-        claim.encode(out);
-        proof.len().encode(out);
+        let (header, claim, proof_len) = self.proof_parts();
+        header.encode(out);
+        out.put_slice(claim);
+        out.put_u32(proof_len);
     }
 
     fn length(&self) -> usize {
@@ -1972,49 +1978,22 @@ mod tests {
 
     #[test]
     fn proof_signing_payload_matches_independent_rlp_vector() {
-        let sender = Address::repeat_byte(0x11);
-        let mut data = vec![32, 32];
-        data.extend_from_slice(sender.into_word().as_slice());
-        data.extend_from_slice(&[0; 32]);
-        data.extend_from_slice(&[7; 65]);
-        let tx = TxEip8141 {
-            chain_id: 1,
-            nonce: 7,
-            nonce_keys: None,
-            sender,
-            frames: vec![
-                Frame {
-                    mode: FrameMode::Proof,
-                    target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
-                    limits: alloy_eips::eip8141::FrameLimits { execution: 3100, state: 0 },
-                    data: data.into(),
-                    ..Default::default()
-                },
-                Frame {
-                    mode: FrameMode::Verify,
-                    flags: 3,
-                    limits: alloy_eips::eip8141::FrameLimits { execution: 10000, state: 0 },
-                    data: Bytes::from_static(&[0]),
-                    ..Default::default()
-                },
-            ],
-            fees: TransactionFees {
-                max_fee: U256::from(100000),
-                max_priority_fee_per_gas: U256::ONE,
-            },
-            ..Default::default()
-        };
+        // Hegota devnet-1 transaction_hash_vectors.json, variable-32-40.
+        let raw = alloy_primitives::hex!(
+            "06f8c901c007941111111111111111111111111111111111111111f89ff86b0380942222222222222222222222222222222222222222c4821f408080b84c20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800fecf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0"
+        );
+        let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
         let mut encoded = Vec::new();
         tx.encode_for_signing(&mut encoded);
-        // Independently encoded seven-field envelope; proof data is [claim, length].
+        assert_eq!(tx.payload_len_for_signature(), encoded.len());
         assert_eq!(
             encoded,
             alloy_primitives::hex!(
-                "06f89201c007941111111111111111111111111111111111111111f871f86403809400000000000000000000000000000000000081a1c4820c1c8080f845b84220200000000000000000000000001111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000000000000041ca010380c4822710808000c5830186a001c0"
+                "06f8cb01c007941111111111111111111111111111111111111111f8a1f86d0340942222222222222222222222222222222222222222c4821f408080b84e20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800000002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0"
             )
         );
         let hash = alloy_primitives::hex!(
-            "6d137fff613e34163ff75d17fb6eb0450ce08afdbea4663b8008c7539950f5edcc41ec0b1707bb39"
+            "969d565d9cebe2d400f83e48236622a126b23550e570bd21e932267535c5421c28c5e7645b3cd6b1"
         );
         assert_eq!(tx.signing_hash_40(), hash);
         assert_eq!(tx.signature_hash(), B256::from_slice(&hash[..32]));
