@@ -111,14 +111,15 @@ pub enum TxEip8141ValidationError {
 
 const MAX_TX_TOTAL_GAS_LIMIT: u64 = u32::MAX as u64;
 
+// Only the signing preimage may set this bit.
+const ELIDED_FLAG: u8 = 0x40;
+
 static EMPTY_INPUT: Bytes = Bytes::new();
 
 struct SigningFrame<'a>(&'a Frame);
 
 impl<'a> SigningFrame<'a> {
     fn flags(&self) -> u8 {
-        // Only the signing preimage may set this bit.
-        const ELIDED_FLAG: u8 = 0x40;
         self.0.flags | if self.0.mode.is_proof() { ELIDED_FLAG } else { 0 }
     }
 
@@ -134,7 +135,7 @@ impl<'a> SigningFrame<'a> {
 
     fn data_length(&self) -> usize {
         let frame = self.0;
-        if frame.mode != FrameMode::Proof {
+        if frame.mode != FrameMode::Proof || frame.flags & ELIDED_FLAG != 0 {
             return frame.data.length();
         }
         self.proof_parts().0.length_with_payload()
@@ -160,7 +161,7 @@ impl Encodable for SigningFrame<'_> {
         frame.target.encode(out);
         frame.limits.encode(out);
         frame.value.encode(out);
-        if frame.mode != FrameMode::Proof {
+        if frame.mode != FrameMode::Proof || frame.flags & ELIDED_FLAG != 0 {
             frame.data.encode(out);
             return;
         }
@@ -1771,7 +1772,7 @@ mod tests {
         constants::{ATOMIC_BATCH_FLAG, EXPIRY_DATA_LENGTH, EXPIRY_VERIFIER},
         ApprovalScope, FrameAddress, FrameLimits, FrameMode, TransactionFees,
     };
-    use alloy_primitives::{Address, Bytes, U256};
+    use alloy_primitives::{hex, Address, Bytes, U256};
 
     #[test]
     fn arbitrary_frame_budgets_roundtrip() {
@@ -1977,27 +1978,42 @@ mod tests {
     }
 
     #[test]
-    fn proof_signing_payload_matches_independent_rlp_vector() {
-        // Hegota devnet-1 transaction_hash_vectors.json, variable-32-40.
-        let raw = alloy_primitives::hex!(
-            "06f8c901c007941111111111111111111111111111111111111111f89ff86b0380942222222222222222222222222222222222222222c4821f408080b84c20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800fecf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0"
-        );
-        let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
-        let mut encoded = Vec::new();
-        tx.encode_for_signing(&mut encoded);
-        assert_eq!(tx.payload_len_for_signature(), encoded.len());
-        assert_eq!(
-            encoded,
-            alloy_primitives::hex!(
-                "06f8cb01c007941111111111111111111111111111111111111111f8a1f86d0340942222222222222222222222222222222222222222c4821f408080b84e20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800000002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0"
-            )
-        );
-        let hash = alloy_primitives::hex!(
-            "969d565d9cebe2d400f83e48236622a126b23550e570bd21e932267535c5421c28c5e7645b3cd6b1"
-        );
-        assert_eq!(tx.signing_hash_40(), hash);
-        assert_eq!(tx.signature_hash(), B256::from_slice(&hash[..32]));
-        assert_eq!(TypedTransaction::from(tx).signature_hash(), B256::from_slice(&hash[..32]));
+    fn proof_signing_payload_matches_independent_rlp_vectors() {
+        // Frozen Hegota devnet-1 vectors from execution-specs at 370d8cba.
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../testdata/eip8141_transaction_hash_vectors.json"
+        ))
+        .unwrap();
+        for vector in vectors {
+            let name = vector["name"].as_str().unwrap();
+            let raw = hex::decode(vector["rawTransaction"].as_str().unwrap()).unwrap();
+            let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
+            if vector["validTransaction"].as_bool() == Some(false) {
+                assert_eq!(
+                    tx.validate(),
+                    Err(TxEip8141ValidationError::Proof(Eip8141Error::InvalidProof(
+                        "flags are not valid for PROOF"
+                    ))),
+                    "{name}"
+                );
+            }
+            let Some(preimage) = vector["signingPreimage"].as_str() else {
+                assert_eq!(vector["validTransaction"].as_bool(), Some(false), "{name}");
+                continue;
+            };
+            let mut encoded = Vec::new();
+            tx.encode_for_signing(&mut encoded);
+            assert_eq!(tx.payload_len_for_signature(), encoded.len(), "{name}");
+            assert_eq!(encoded, hex::decode(preimage).unwrap(), "{name}");
+            let hash = hex::decode(vector["wideSigHash"].as_str().unwrap()).unwrap();
+            assert_eq!(tx.signing_hash_40().as_slice(), hash.as_slice(), "{name}");
+            assert_eq!(tx.signature_hash(), B256::from_slice(&hash[..32]), "{name}");
+            assert_eq!(
+                TypedTransaction::from(tx).signature_hash(),
+                B256::from_slice(&hash[..32]),
+                "{name}"
+            );
+        }
     }
 
     #[test]
