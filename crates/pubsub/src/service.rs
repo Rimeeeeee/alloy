@@ -1,10 +1,10 @@
 use crate::{
     handle::ConnectionHandle,
     ix::PubSubInstruction,
-    managers::{InFlight, RequestManager, SubscriptionManager},
+    managers::{InFlight, RequestManager, SubResponse, SubscriptionManager},
     PubSubConnect, PubSubFrontend, RawSubscription,
 };
-use alloy_json_rpc::{Id, PubSubItem, Request, Response, ResponsePayload, RpcError, SubId};
+use alloy_json_rpc::{PubSubItem, Request, Response, ResponsePayload, RpcError, SubId};
 use alloy_primitives::B256;
 use alloy_transport::{
     utils::{to_json_raw_value, Spawnable},
@@ -21,8 +21,6 @@ use wasmtimer::tokio::sleep;
 use tokio::time::sleep;
 
 const MAX_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const RESUBSCRIBE_PREFIX: &str = "resubscribe-";
-const UNSUBSCRIBE_PREFIX: &str = "unsubscribe-";
 
 /// The service contains the backend handle, a subscription manager, and the
 /// configuration details required to reconnect.
@@ -79,17 +77,13 @@ impl<T: PubSubConnect> PubSubService<T> {
         std::mem::replace(&mut self.handle, handle).shutdown();
 
         // Re-issue pending requests.
-        self.in_flights.retain(|id, req| {
-            // Active subscriptions get a fresh request below, even if the previous
-            // connection closed before its resubscription was acknowledged.
-            !matches!(id, Id::String(s) if s.starts_with(RESUBSCRIBE_PREFIX))
-                && (req.is_subscription() || !req.tx.is_closed())
-        });
+        self.in_flights.remove_cancelled(|local_id| self.subs.contains(local_id));
         debug!(count = self.in_flights.len(), "Reissuing pending requests");
-        for (_, in_flight) in self.in_flights.iter() {
-            let msg = in_flight.request.serialized().to_owned();
-            self.dispatch_request(msg)?;
-        }
+        // Requests that exceeded their reissue limit are dropped instead.
+        let to_socket = &self.handle.to_socket;
+        self.in_flights.reissue_or_drain(|msg| {
+            to_socket.send(msg).map(drop).map_err(|_| TransportErrorKind::backend_gone())
+        })?;
 
         // Re-subscribe to all active subscriptions
         debug!(count = self.subs.len(), "Re-starting active subscriptions");
@@ -98,18 +92,8 @@ impl<T: PubSubConnect> PubSubService<T> {
         self.subs.drop_server_ids();
 
         // Dispatch all subscription requests.
-        for (local_id, sub) in self.subs.iter() {
-            // A string ID keeps the re-subscription from replacing a pending request that reuses
-            // the original subscribe request's ID. The params are passed through verbatim so the
-            // params hash, and with it the local ID, stays the same.
-            let orig = sub.request();
-            let id = Id::String(format!("{RESUBSCRIBE_PREFIX}{local_id}"));
-            let mut req = match orig.params() {
-                Some(params) => Request::new(orig.method_clone(), id, params).serialize(),
-                None => Request::new(orig.method_clone(), id, ()).serialize(),
-            }
-            .expect("no ser error");
-            req.set_subscription_status(true);
+        for (_, sub) in self.subs.iter() {
+            let req = sub.request().to_owned();
             let (in_flight, _) = InFlight::new(req.clone(), sub.tx.receiver_count());
             self.in_flights.insert(in_flight);
 
@@ -129,23 +113,6 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn service_request(&mut self, in_flight: InFlight) -> TransportResult<()> {
         // A caller may have stopped waiting while reconnect blocked this queue.
         if !in_flight.is_subscription() && in_flight.tx.is_closed() {
-            return Ok(());
-        }
-        let id = in_flight.request.id();
-        if matches!(id, Id::String(s) if s.starts_with(RESUBSCRIBE_PREFIX) || s.starts_with(UNSUBSCRIBE_PREFIX))
-        {
-            let _ = in_flight
-                .tx
-                .send(Err(TransportErrorKind::custom_str("request id is reserved for pubsub")));
-            return Ok(());
-        }
-        // Responses are routed by ID, so a second request with an ID that is still registered
-        // would take the earlier request's response. The server answers the earlier request
-        // even if its caller stopped waiting.
-        if self.in_flights.contains(id) {
-            let _ = in_flight
-                .tx
-                .send(Err(TransportErrorKind::custom_str("request id is already in flight")));
             return Ok(());
         }
         let brv = in_flight.request().serialized().to_owned();
@@ -171,20 +138,17 @@ impl<T: PubSubConnect> PubSubService<T> {
         if !self.subs.release(local_id) {
             return Ok(());
         }
-        if let Some(server_id) = self.subs.server_id_for(&local_id) {
-            self.dispatch_unsubscribe(local_id, server_id)?;
+        if let Some(server_id) = self.subs.server_id_for(&local_id).cloned() {
+            self.dispatch_unsubscribe(&server_id)?;
         }
         self.subs.remove_sub(local_id);
         Ok(())
     }
 
-    /// Ask the server to cancel its subscription `server_id`, known locally as `local_id`.
-    fn dispatch_unsubscribe(&self, local_id: B256, server_id: &SubId) -> TransportResult<()> {
-        // A string id keeps the reply from matching a request issued by `RpcClient`,
-        // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
-        // dropped on arrival. The server ID keeps the ids of two cancels for one local ID
-        // apart.
-        let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}-{server_id:?}"));
+    /// Ask the server to cancel its subscription `server_id`.
+    fn dispatch_unsubscribe(&mut self, server_id: &SubId) -> TransportResult<()> {
+        // The request is not tracked in `in_flights`, so the reply is dropped on arrival.
+        let id = self.in_flights.next_service_id();
         let req = Request::new("eth_unsubscribe", id, [server_id]);
         let brv = req.serialize().expect("no ser error").take_request();
 
@@ -208,7 +172,26 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn handle_item(&mut self, item: PubSubItem) -> TransportResult<()> {
         match item {
             PubSubItem::Response(resp) => match self.in_flights.handle_response(resp) {
-                Some((server_id, in_flight)) => self.handle_sub_response(in_flight, server_id),
+                Some(SubResponse::Created(server_id, in_flight)) => {
+                    self.handle_sub_response(in_flight, server_id)
+                }
+                Some(SubResponse::Failed { id, local_id, error }) => {
+                    // Only the failed resubscription itself leaves a subscription with nothing
+                    // upstream, so its stream would neither yield nor end. Close it, so that its
+                    // consumers can resubscribe. A subscription that got a server ID from another
+                    // subscribe stays open.
+                    if self.subs.server_id_for(&local_id).is_none()
+                        && self.subs.request_id_for(&local_id) == Some(&id)
+                    {
+                        warn!(
+                            %local_id,
+                            ?error,
+                            "Closing subscription after failed resubscription"
+                        );
+                        self.subs.close_sub(local_id);
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             },
             PubSubItem::Notification(notification) => {
@@ -236,15 +219,17 @@ impl<T: PubSubConnect> PubSubService<T> {
         if in_flight.tx.is_closed() && !self.subs.contains(&local_id) {
             if self.subs.local_id_for(&server_id).is_none() {
                 // A failed dispatch means that the backend is gone, and the subscription with it.
-                let _ = self.dispatch_unsubscribe(local_id, &server_id);
+                let _ = self.dispatch_unsubscribe(&server_id);
             }
             return Ok(());
         }
 
         // A request with the params of an active subscription takes over its routing. Cancel
         // the server ID that it replaces, as its notifications are no longer routed.
-        if let Some(replaced) = self.subs.server_id_for(&local_id).filter(|id| **id != server_id) {
-            let _ = self.dispatch_unsubscribe(local_id, replaced);
+        if let Some(replaced) =
+            self.subs.server_id_for(&local_id).filter(|id| **id != server_id).cloned()
+        {
+            let _ = self.dispatch_unsubscribe(&replaced);
         }
         self.subs.upsert(request, server_id, in_flight.channel_size);
 
@@ -413,7 +398,7 @@ fn reconnect_retry_interval(base_interval: Duration, retry_count: u32) -> Durati
 mod tests {
     use super::*;
     use crate::ConnectionInterface;
-    use alloy_json_rpc::Request;
+    use alloy_json_rpc::{Id, Request};
     use std::{
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -920,8 +905,8 @@ mod tests {
         // Re-subscribing after a reconnect does not add a holder.
         service.reconnect().await.unwrap();
         replacement_interface.from_frontend.try_recv().unwrap();
-        let resp = format!(r#"{{"jsonrpc":"2.0","id":"resubscribe-{local_id}","result":"0x3"}}"#);
-        service.handle_item(serde_json::from_str(&resp).unwrap()).unwrap();
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":"0x3"}"#;
+        service.handle_item(serde_json::from_str(resp).unwrap()).unwrap();
 
         // The first release leaves the subscription open for the other holder.
         service.service_unsubscribe(local_id).unwrap();
@@ -966,5 +951,69 @@ mod tests {
             let unsub = interface.from_frontend.try_recv().unwrap();
             assert!(unsub.get().contains(&format!(r#""params":["{server_id}"]"#)));
         }
+    }
+
+    /// Mock connector: every reconnect succeeds with a fresh backend, whose
+    /// interface is handed to the test.
+    #[derive(Clone, Debug)]
+    struct ReconnectToNewBackend(mpsc::UnboundedSender<ConnectionInterface>);
+
+    impl PubSubConnect for ReconnectToNewBackend {
+        fn is_local(&self) -> bool {
+            true
+        }
+
+        async fn connect(&self) -> TransportResult<ConnectionHandle> {
+            Err(TransportErrorKind::custom_str("connect is not used in this test"))
+        }
+
+        async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
+            let (handle, interface) = ConnectionHandle::new();
+            self.0.send(interface).expect("test should still be running");
+            Ok(handle)
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_request_is_drained_after_repeated_reconnects() {
+        let (interfaces_tx, mut interfaces) = mpsc::unbounded_channel();
+        let (handle, interface) = ConnectionHandle::new();
+        interfaces_tx.send(interface).unwrap();
+
+        let (tx, reqs) = mpsc::unbounded_channel();
+        let service = PubSubService {
+            handle,
+            connector: ReconnectToNewBackend(interfaces_tx),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: RequestManager::default(),
+        };
+        service.spawn();
+
+        let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+        let expected = req.serialized().get().to_owned();
+        let (in_flight, rx) = InFlight::new(req, 16);
+        tx.send(PubSubInstruction::Request(in_flight)).unwrap();
+
+        // The initial send plus 3 re-issues each reach a backend, which then dies.
+        for _ in 0..4 {
+            let mut interface = timeout(Duration::from_secs(1), interfaces.recv())
+                .await
+                .expect("service should reconnect")
+                .expect("connector is alive");
+            let dispatched = timeout(Duration::from_secs(1), interface.recv_from_frontend())
+                .await
+                .expect("request should be dispatched")
+                .expect("backend should receive the request");
+            assert_eq!(dispatched.get(), expected);
+            interface.close_with_error();
+        }
+
+        let err = timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("request should resolve within timeout")
+            .expect("oneshot should receive a value, not be dropped")
+            .expect_err("drained request should receive an error");
+        assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
     }
 }
