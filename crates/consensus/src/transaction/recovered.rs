@@ -188,6 +188,10 @@ impl<T: Encodable2718> Encodable2718 for Recovered<T> {
         self.inner.trie_hash()
     }
 
+    fn encode_trie_value(&self, out: &mut dyn alloy_rlp::BufMut) {
+        self.inner.encode_trie_value(out)
+    }
+
     fn canonical_hash(&self) -> B256 {
         self.inner.canonical_hash()
     }

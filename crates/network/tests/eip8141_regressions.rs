@@ -21,7 +21,7 @@ fn frame_tx() -> TxEip8141 {
         nonce: 7,
         nonce_keys: None,
         sender: Address::repeat_byte(1),
-        frames: vec![Frame::default()],
+        frames: vec![Frame { target: Address::repeat_byte(1).into(), ..Default::default() }],
         fees: TransactionFees { max_fee: U256::from(100), max_priority_fee_per_gas: U256::from(1) },
         ..Default::default()
     }
@@ -159,13 +159,15 @@ fn generic_conversion_preserves_frames_through_envelopes() {
 
 #[test]
 fn completion_and_build_resolve_frame_requests() {
-    let request: TransactionRequest = frame_tx().into();
+    let mut request: TransactionRequest = frame_tx().into();
+    request.frames.as_mut().unwrap()[0].target = Default::default();
     let frame_request = &request.frames.as_ref().unwrap()[0];
     assert_eq!(frame_request.execution_gas, Some(0));
     assert_eq!(frame_request.state_gas, Some(0));
     request.complete_8141().unwrap();
     let built = request.build_8141().unwrap();
-    assert_eq!(built.frames, vec![Frame::default()]);
+    // An omitted target is built as the sender.
+    assert_eq!(built, frame_tx());
 }
 
 #[test]

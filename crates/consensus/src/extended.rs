@@ -184,6 +184,13 @@ where
         }
     }
 
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::BuiltIn(envelope) => envelope.encode_trie_value(out),
+            Self::Other(tx) => tx.encode_trie_value(out),
+        }
+    }
+
     fn canonical_hash(&self) -> B256 {
         match self {
             Self::BuiltIn(envelope) => envelope.canonical_hash(),

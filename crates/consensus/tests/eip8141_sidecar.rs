@@ -13,7 +13,7 @@ use alloy_eips::{
     eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB, Decodable7594},
     eip8141::{FRAME_TX_TYPE, Frame},
 };
-use alloy_primitives::{B256, Sealable, keccak256};
+use alloy_primitives::{Address, B256, Sealable};
 use alloy_rlp::{Decodable, Encodable, Header};
 
 type Sidecar = BlobTransactionSidecarEip7594;
@@ -23,7 +23,7 @@ type WithSidecar = TxEip8141WithSidecar<Sidecar>;
 fn transaction() -> TxEip8141 {
     TxEip8141 {
         chain_id: 1,
-        frames: vec![Frame::default()],
+        frames: vec![Frame { target: Address::ZERO.into(), ..Default::default() }],
         blob_versioned_hashes: vec![B256::repeat_byte(1)],
         ..Default::default()
     }
@@ -67,7 +67,7 @@ fn trie_commitments_exclude_sidecars_and_preserve_distinct_identity() {
         }
         assert_eq!(tx.validate(), Ok(()));
         let identity = tx.signature_hash();
-        let commitment = keccak256(tx.encoded_2718());
+        let commitment = B256::from_slice(&tx.tree_root()[..32]);
         assert_ne!(identity, commitment);
         assert_eq!(tx.canonical_hash(), identity);
         assert_eq!(tx.trie_hash(), commitment);

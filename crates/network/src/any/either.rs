@@ -353,6 +353,14 @@ impl Encodable2718 for AnyTxEnvelope {
         }
     }
 
+    #[track_caller]
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Ethereum(t) => t.encode_trie_value(out),
+            Self::Unknown(inner) => panic_unknown_transaction_encoding(inner.ty()),
+        }
+    }
+
     fn canonical_hash(&self) -> B256 {
         match self {
             Self::Ethereum(tx) => tx.canonical_hash(),
