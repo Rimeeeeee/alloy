@@ -739,8 +739,13 @@ impl TransactionRequest {
             .ok_or("frames")?
             .iter()
             .cloned()
-            .map(Frame::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|frame| {
+                let mut frame = Frame::try_from(frame)?;
+                // An omitted target is not valid on the wire.
+                frame.target = frame.resolved_target(sender).into();
+                Ok(frame)
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
         let fees = self.resolved_frame_fees()?;
         let hashes = self.frame_blob_hashes()?;
         let transaction = alloy_consensus::transaction::eip8141::TxEip8141Ref {

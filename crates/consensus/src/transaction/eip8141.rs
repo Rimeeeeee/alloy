@@ -1717,7 +1717,8 @@ mod tests {
     }
 
     fn valid_tx() -> TxEip8141 {
-        TxEip8141 { frames: vec![Frame::default()], ..Default::default() }
+        let frame = Frame { target: Address::ZERO.into(), ..Default::default() };
+        TxEip8141 { frames: vec![frame], ..Default::default() }
     }
 
     #[test]
@@ -1745,7 +1746,11 @@ mod tests {
             let tx = TxEip8141 {
                 frames: limits
                     .into_iter()
-                    .map(|limits| Frame { limits, ..Default::default() })
+                    .map(|limits| Frame {
+                        limits,
+                        target: Address::ZERO.into(),
+                        ..Default::default()
+                    })
                     .collect(),
                 ..Default::default()
             };
@@ -1764,6 +1769,7 @@ mod tests {
         // The boundary itself is representable; other validity rules are checked later.
         let tx = TxEip8141 {
             frames: vec![Frame {
+                target: Address::ZERO.into(),
                 limits: FrameLimits { execution: u64::MAX, state: 0 },
                 ..Default::default()
             }],
@@ -1845,7 +1851,7 @@ mod tests {
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: ApprovalScope::ExecutionAndPayment.into(),
-                target: FrameAddress::Empty,
+                target: Address::from([0x11; 20]).into(),
                 limits: FrameLimits { execution: 21_000, state: 0 },
                 value: U256::ZERO,
                 data: Bytes::new(),
@@ -2104,7 +2110,8 @@ mod upstream_tests {
     use rand::{rngs::StdRng, RngCore, SeedableRng};
 
     fn valid_tx() -> TxEip8141 {
-        TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }
+        let frame = Frame { target: Address::ZERO.into(), ..Default::default() };
+        TxEip8141 { chain_id: 1, frames: vec![frame], ..Default::default() }
     }
 
     #[test]
@@ -2128,8 +2135,7 @@ mod upstream_tests {
 
     /// Exercise wire representations even when the transaction is not structurally valid.
     fn populated_tx() -> TxEip8141 {
-        let targets =
-            [FrameAddress::Empty, Address::ZERO.into(), Address::repeat_byte(0x22).into()];
+        let targets = [Address::ZERO.into(), Address::repeat_byte(0x22).into()];
         let modes = [FrameMode::Default, FrameMode::Verify, FrameMode::Sender];
         let lengths = [0, 1, 55, 56, 255, 256];
         TxEip8141 {
@@ -2239,7 +2245,9 @@ mod upstream_tests {
     #[test]
     #[cfg(feature = "serde")]
     fn serde_preserves_rpc_quantities_and_optional_addresses() {
-        let tx = populated_tx();
+        let mut tx = populated_tx();
+        tx.frames[0].target = FrameAddress::Empty;
+        tx.frames[1].target = Address::ZERO.into();
         let json = serde_json::to_value(&tx).unwrap();
         assert_eq!(json["chainId"], "0xffffffffffffffff");
         assert_eq!(json["nonce"], "0xffffffffffffffff");
@@ -2307,6 +2315,7 @@ mod upstream_tests {
         let mut tx = valid_tx();
         // A funded sender contract can approve execution and payment in this frame.
         tx.sender = Address::repeat_byte(0x11);
+        tx.frames[0].target = tx.sender.into();
         tx.frames[0].mode = FrameMode::Verify;
         tx.frames[0].flags = ApprovalScope::ExecutionAndPayment as u8;
         // Include intrinsic gas in G, and reserve both execution and state gas.
@@ -2440,7 +2449,7 @@ mod upstream_tests {
         tx.sender = Address::repeat_byte(0x11);
         // Independently assembled: type 6; seven-field list; one six-field frame.
         let expected = hex!(
-            "06e601c080941111111111111111111111111111111111111111c9c8808080c280808080c28080c0"
+            "06f83a01c080941111111111111111111111111111111111111111dddc8080940000000000000000000000000000000000000000c280808080c28080c0"
         );
         assert_eq!(tx.encoded_2718(), expected);
         assert_eq!(tx.encode_2718_len(), expected.len());
@@ -2456,7 +2465,12 @@ mod upstream_tests {
             data[..2].fill(32);
             tx.frames.insert(
                 0,
-                Frame { mode: FrameMode::Proof, data: data.clone().into(), ..Default::default() },
+                Frame {
+                    mode: FrameMode::Proof,
+                    target: Address::ZERO.into(),
+                    data: data.clone().into(),
+                    ..Default::default()
+                },
             );
             let encoded = tx.encoded_2718();
             assert_eq!(tx.encode_2718_len(), encoded.len());
@@ -2511,7 +2525,7 @@ mod upstream_tests {
                 Err(TxEip8141ValidationError::FrameCount(count))
             };
             assert_eq!(validate_frame_count(count), expected);
-            let tx = TxEip8141 { frames: vec![Frame::default(); count], ..valid_tx() };
+            let tx = TxEip8141 { frames: vec![valid_tx().frames[0].clone(); count], ..valid_tx() };
             let encoded = alloy_rlp::encode(&tx);
             let decoded = TxEip8141::decode(&mut encoded.as_slice());
             if count <= MAX_FRAMES {
@@ -2860,7 +2874,7 @@ mod upstream_tests {
     fn transaction_identity_distinguishes_network_and_rpc_hashes() {
         use crate::transaction::{PooledTransaction, TxHashRef};
 
-        let raw = hex!("06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0");
+        let raw = hex!("06f87001c007941111111111111111111111111111111111111111f846e30103941111111111111111111111111111111111111111c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0");
         let tx = TxEip8141::decode_2718_exact(&raw).unwrap();
         let tx_hash = tx.tx_hash();
         let full_hash = tx.trie_hash();

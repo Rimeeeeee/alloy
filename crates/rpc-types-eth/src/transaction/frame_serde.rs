@@ -270,7 +270,7 @@ mod tests {
     fn frame_priority_fee_json_preserves_integer_boundaries_and_selects_frames() {
         for priority in [U256::from(u128::MAX), U256::from(u128::MAX) + U256::ONE, U256::MAX] {
             let tx = TxEip8141 {
-                frames: vec![Frame::default()],
+                frames: vec![Frame { target: Address::ZERO.into(), ..Default::default() }],
                 fees: TransactionFees {
                     max_fee: U256::from(u128::MAX),
                     max_priority_fee_per_gas: priority,

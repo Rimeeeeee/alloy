@@ -633,7 +633,10 @@ mod tests {
     fn pooled_eip8141_roundtrips_with_and_without_sidecar() {
         let tx = TxEip8141 {
             chain_id: 1,
-            frames: vec![alloy_eips::eip8141::Frame::default()],
+            frames: vec![alloy_eips::eip8141::Frame {
+                target: alloy_primitives::Address::ZERO.into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
 
@@ -693,7 +696,10 @@ mod tests {
         let sidecar = eip7594_sidecar();
         let tx = TxEip8141 {
             chain_id: 1,
-            frames: vec![alloy_eips::eip8141::Frame::default()],
+            frames: vec![alloy_eips::eip8141::Frame {
+                target: alloy_primitives::Address::ZERO.into(),
+                ..Default::default()
+            }],
             blob_versioned_hashes: sidecar.versioned_hashes().collect(),
             ..Default::default()
         };

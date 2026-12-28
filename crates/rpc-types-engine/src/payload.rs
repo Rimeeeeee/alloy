@@ -4140,7 +4140,8 @@ mod tests {
     #[test]
     fn raw_frame_transactions_commit_to_their_tree_root() {
         let frame =
-            TxEip8141 { chain_id: 1, frames: vec![Default::default()], ..Default::default() };
+            alloy_eips::eip8141::Frame { target: Address::ZERO.into(), ..Default::default() };
+        let frame = TxEip8141 { chain_id: 1, frames: vec![frame], ..Default::default() };
         let legacy = TxEnvelope::Legacy(alloy_consensus::SignableTransaction::into_signed(
             alloy_consensus::TxLegacy::default(),
             alloy_primitives::Signature::test_signature(),
