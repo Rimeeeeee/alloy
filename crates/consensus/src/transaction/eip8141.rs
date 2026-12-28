@@ -928,9 +928,8 @@ impl TxEip8141 {
 
     /// Decodes the fields of the transaction from RLP bytes.
     ///
-    /// This structural decoder does not enforce the frame count or aggregate frame gas limits.
-    /// Network decoding through [`Decodable`] additionally bounds the frame count while decoding
-    /// and validates gas limits before returning a transaction.
+    /// This structural decoder does not enforce the frame count, explicit frame targets or
+    /// aggregate frame gas limits. Network decoding through [`Decodable`] checks all three.
     pub fn rlp_decode_fields(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         Self::rlp_decode_fields_inner(buf, false)
     }
@@ -951,7 +950,11 @@ impl TxEip8141 {
                 if frames.len() == MAX_FRAMES {
                     return Err(alloy_rlp::Error::Custom("too many EIP-8141 frames"));
                 }
-                frames.push(Decodable::decode(&mut frame_bytes)?);
+                let frame = Frame::decode(&mut frame_bytes)?;
+                if !frame.target.is_address() {
+                    return Err(alloy_rlp::Error::Custom("EIP-8141 frame target is empty"));
+                }
+                frames.push(frame);
             }
             frames
         } else {
@@ -1777,6 +1780,18 @@ mod tests {
         };
         let encoded = alloy_rlp::encode(&tx);
         assert_eq!(TxEip8141::decode(&mut encoded.as_slice()), Ok(tx));
+    }
+
+    #[test]
+    fn only_network_decoding_rejects_empty_targets() {
+        let tx = TxEip8141 { frames: vec![Frame::default()], ..Default::default() };
+        assert_eq!(
+            TxEip8141::decode(&mut alloy_rlp::encode(&tx).as_slice()),
+            Err(alloy_rlp::Error::Custom("EIP-8141 frame target is empty"))
+        );
+        let mut fields = Vec::new();
+        tx.rlp_encode_fields(&mut fields);
+        assert_eq!(TxEip8141::rlp_decode_fields(&mut fields.as_slice()), Ok(tx));
     }
 
     #[test]
