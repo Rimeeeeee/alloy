@@ -526,6 +526,13 @@ impl Eip2718EncodableReceipt for ReceiptEnvelope {
             Self::Eip8141(receipt) => receipt.payload.encode(out),
         }
     }
+
+    fn encode_trie_value_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
+        match self {
+            Self::Eip8141(receipt) => receipt.encode_trie_value(out),
+            _ => self.eip2718_encode_with_bloom(bloom, out),
+        }
+    }
 }
 
 impl Eip2718DecodableReceipt for ReceiptEnvelope {
@@ -605,6 +612,13 @@ impl Encodable2718 for ReceiptEnvelope {
             | Self::Eip4844(t)
             | Self::Eip7702(t) => t.encode(out),
             Self::Eip8141(t) => t.payload.encode(out),
+        }
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Eip8141(receipt) => receipt.encode_trie_value(out),
+            _ => self.encode_2718(out),
         }
     }
 }
@@ -1064,6 +1078,15 @@ mod test {
             ReceiptEnvelope::rlp_decode_with_bloom(&mut network_encoded.as_slice()).unwrap();
         assert_eq!(decoded_with_bloom.receipt, decoded);
         assert_eq!(decoded_with_bloom.logs_bloom, logs_bloom);
+
+        // The trie value and hash commit to the tree root, with or without a memoized bloom.
+        let tree_root = envelope.as_eip8141().unwrap().tree_root();
+        let trie_value = [&[FRAME_TX_TYPE], tree_root.as_slice()].concat();
+        let mut value = Vec::new();
+        decoded_with_bloom.encode_trie_value(&mut value);
+        assert_eq!(value, trie_value);
+        assert_eq!(decoded_with_bloom.trie_hash(), alloy_primitives::keccak256(&trie_value));
+        assert_eq!(envelope.trie_hash(), alloy_primitives::keccak256(trie_value));
     }
 
     #[test]

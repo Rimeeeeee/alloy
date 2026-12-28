@@ -208,6 +208,13 @@ impl Encodable2718 for AnyReceiptEnvelope {
             }
         }
     }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Ethereum(receipt) => receipt.encode_trie_value(out),
+            Self::Other { .. } => self.encode_2718(out),
+        }
+    }
 }
 
 impl Decodable2718 for AnyReceiptEnvelope {

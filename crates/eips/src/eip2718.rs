@@ -278,9 +278,20 @@ pub trait Encodable2718: Typed2718 + Sized + Send + Sync {
     /// ONLY by the Ethereum merkle-patricia trie and associated proofs. Do not
     /// call this method unless you are building a full or light client.
     ///
-    /// The trie hash is the keccak256 hash of the 2718-encoded envelope.
+    /// The trie hash is the keccak256 hash of [`Self::encode_trie_value`], except for an EIP-8141
+    /// transaction, which uses the first 32 bytes of its hash tree root.
     fn trie_hash(&self) -> B256 {
-        keccak256(self.encoded_2718())
+        let mut value = Vec::with_capacity(self.encode_2718_len());
+        self.encode_trie_value(&mut value);
+        keccak256(value)
+    }
+
+    /// Encodes the value held by a transactions or receipts trie.
+    ///
+    /// This is the 2718 encoding, except for EIP-8141 types, which commit to their type byte and
+    /// hash tree root.
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.encode_2718(out);
     }
 
     /// Returns the envelope's identifying hash.
@@ -346,6 +357,10 @@ impl<T: Encodable2718> Encodable2718 for Sealed<T> {
         self.inner().trie_hash()
     }
 
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        self.inner().encode_trie_value(out);
+    }
+
     fn canonical_hash(&self) -> B256 {
         self.hash()
     }
@@ -362,6 +377,10 @@ impl<T: Encodable2718 + Clone> Encodable2718 for Cow<'_, T> {
 
     fn trie_hash(&self) -> B256 {
         (**self).trie_hash()
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        (**self).encode_trie_value(out)
     }
 
     fn canonical_hash(&self) -> B256 {
@@ -536,6 +555,13 @@ impl<L: Encodable2718, R: Encodable2718> Encodable2718 for either::Either<L, R> 
         match self {
             Self::Left(l) => l.trie_hash(),
             Self::Right(r) => r.trie_hash(),
+        }
+    }
+
+    fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        match self {
+            Self::Left(l) => l.encode_trie_value(out),
+            Self::Right(r) => r.encode_trie_value(out),
         }
     }
 

@@ -142,6 +142,12 @@ pub trait Eip2718EncodableReceipt: RlpEncodableReceipt + Typed2718 {
 
     /// EIP-2718 encodes the receipt with the provided bloom filter.
     fn eip2718_encode_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut);
+
+    /// Encodes the value held by a receipts trie, see
+    /// [`Encodable2718::encode_trie_value`](alloy_eips::eip2718::Encodable2718::encode_trie_value).
+    fn encode_trie_value_with_bloom(&self, bloom: &Bloom, out: &mut dyn BufMut) {
+        self.eip2718_encode_with_bloom(bloom, out);
+    }
 }
 
 /// Receipt type that knows how to decode itself along with bloom from EIP-2718 format.

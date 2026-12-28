@@ -139,7 +139,7 @@ impl<T: TxTy> EthereumReceipt<T> {
     ///
     /// NOTE: Prefer [`crate::proofs::calculate_receipt_root`] if you have log blooms memoized.
     pub fn calculate_receipt_root_no_memo(receipts: &[Self]) -> B256 {
-        ordered_trie_root_with_encoder(receipts, |r, buf| r.with_bloom_ref().encode_2718(buf))
+        ordered_trie_root_with_encoder(receipts, |r, buf| r.with_bloom_ref().encode_trie_value(buf))
     }
 }
 

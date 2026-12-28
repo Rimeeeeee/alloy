@@ -1,6 +1,6 @@
 use crate::{Eip658Value, TxReceipt};
 use alloc::vec::Vec;
-use alloy_eips::eip8141::FrameReceiptPayload;
+use alloy_eips::eip8141::{FrameReceiptPayload, FRAME_TX_TYPE};
 use alloy_primitives::{logs_bloom, Bloom, Log};
 use alloy_rlp::{BufMut, Decodable, Encodable};
 use core::fmt;
@@ -73,6 +73,14 @@ impl<T> FrameReceiptEnvelope<T> {
     /// Sets cumulative gas without changing the frame payloads or cached logs.
     pub const fn set_cumulative_gas_used(&mut self, cumulative_gas_used: u64) {
         self.payload.cumulative_gas_used = cumulative_gas_used;
+    }
+}
+
+impl<T: AsRef<Log>> FrameReceiptEnvelope<T> {
+    /// Encodes the value held by a receipts trie: the type byte and the hash tree root.
+    pub fn encode_trie_value(&self, out: &mut dyn BufMut) {
+        out.put_u8(FRAME_TX_TYPE);
+        out.put_slice(self.payload.tree_root().as_slice());
     }
 }
 

@@ -580,6 +580,12 @@ impl Expander {
                     }
                 }
 
+                fn encode_trie_value(&self, out: &mut dyn #alloy_rlp::BufMut) {
+                    match self {
+                        #(Self::#variant_names(tx) => tx.encode_trie_value(out),)*
+                    }
+                }
+
                 fn canonical_hash(&self) -> #alloy_primitives::B256 {
                     match self {
                         #(Self::#variant_names(tx) => tx.canonical_hash(),)*
