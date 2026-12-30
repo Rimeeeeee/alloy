@@ -429,6 +429,10 @@ pub struct ChainConfig {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_u64_opt")]
     pub amsterdam_time: Option<u64>,
 
+    /// Heze switch time (None = no fork, Some(0) = already on Heze).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_u64_opt")]
+    pub heze_time: Option<u64>,
+
     /// Bogota switch time (None = no fork, 0 = already on bogota).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_u64_opt")]
     pub bogota_time: Option<u64>,
@@ -567,6 +571,8 @@ pub mod serde_bincode_compat {
         #[serde(default)]
         amsterdam_time: Option<u64>,
         #[serde(default)]
+        heze_time: Option<u64>,
+        #[serde(default)]
         bogota_time: Option<u64>,
         #[serde(default)]
         bpo1_time: Option<u64>,
@@ -622,6 +628,7 @@ pub mod serde_bincode_compat {
                 prague_time: value.prague_time,
                 osaka_time: value.osaka_time,
                 amsterdam_time: value.amsterdam_time,
+                heze_time: value.heze_time,
                 bogota_time: value.bogota_time,
                 bpo1_time: value.bpo1_time,
                 bpo2_time: value.bpo2_time,
@@ -670,6 +677,7 @@ pub mod serde_bincode_compat {
                 prague_time: value.prague_time,
                 osaka_time: value.osaka_time,
                 amsterdam_time: value.amsterdam_time,
+                heze_time: value.heze_time,
                 bogota_time: value.bogota_time,
                 bpo1_time: value.bpo1_time,
                 bpo2_time: value.bpo2_time,
@@ -817,6 +825,7 @@ impl ChainConfig {
         let mut osaka = None;
         let mut prague = None;
         let mut amsterdam = None;
+        let mut heze = None;
         let mut bogota = None;
         let mut scheduled = Vec::new();
 
@@ -854,6 +863,12 @@ impl ChainConfig {
                     }
                     None
                 }
+                "Heze" | "heze" => {
+                    if let Some(timestamp) = self.heze_time {
+                        heze = Some((timestamp, params));
+                    }
+                    None
+                }
                 "Bogota" | "bogota" => {
                     if let Some(timestamp) = self.bogota_time {
                         bogota = Some((timestamp, params));
@@ -871,6 +886,7 @@ impl ChainConfig {
         // we must insert amsterdam last because otherwise the ordering is incorrect if all have 0
         // timestamp
         scheduled.extend(amsterdam);
+        scheduled.extend(heze);
         scheduled.extend(bogota);
 
         scheduled.sort_by_key(|(timestamp, _)| *timestamp);
@@ -1008,6 +1024,7 @@ impl Default for ChainConfig {
             prague_time: None,
             osaka_time: None,
             amsterdam_time: None,
+            heze_time: None,
             bogota_time: None,
             bpo1_time: None,
             bpo2_time: None,
@@ -1152,26 +1169,31 @@ mod tests {
     }
 
     #[test]
-    fn blob_schedule_includes_amsterdam_and_bogota() {
-        for (amsterdam, bogota) in [
-            ("amsterdam", "bogota"),
-            ("Amsterdam", "Bogota"),
-            ("Amsterdam", "bogota"),
-            ("amsterdam", "Bogota"),
+    fn blob_schedule_includes_amsterdam_heze_and_bogota() {
+        for (amsterdam, heze, bogota) in [
+            ("amsterdam", "heze", "bogota"),
+            ("Amsterdam", "Heze", "Bogota"),
+            ("Amsterdam", "heze", "bogota"),
+            ("amsterdam", "Heze", "Bogota"),
         ] {
             let config: ChainConfig = serde_json::from_value(json!({
                 "chainId": 1,
                 "bpo1Time": 10,
                 "amsterdamTime": 20,
+                "hezeTime": "0x19",
                 "bogotaTime": 30,
                 "blobSchedule": {
                     "bpo1": { "target": 10, "max": 15, "baseFeeUpdateFraction": 8346193 },
                     (amsterdam): { "target": 14, "max": 21, "baseFeeUpdateFraction": 11684671 },
+                    (heze): { "target": 14, "max": 21, "baseFeeUpdateFraction": 11684671 },
                     (bogota): { "target": 21, "max": 32, "baseFeeUpdateFraction": 20609697 }
                 }
             }))
             .unwrap();
 
+            assert_eq!(config.heze_time, Some(25));
+            let encoded = serde_json::to_vec(&config).unwrap();
+            assert_eq!(serde_json::from_slice::<ChainConfig>(&encoded).unwrap(), config);
             let scheduled = config.blob_schedule_blob_params().scheduled;
             let entries: Vec<_> = scheduled
                 .iter()
@@ -1179,7 +1201,7 @@ mod tests {
                     (*timestamp, params.target_blob_count, params.max_blob_count)
                 })
                 .collect();
-            assert_eq!(entries, vec![(10, 10, 15), (20, 14, 21), (30, 21, 32)]);
+            assert_eq!(entries, vec![(10, 10, 15), (20, 14, 21), (25, 14, 21), (30, 21, 32)]);
         }
     }
 
